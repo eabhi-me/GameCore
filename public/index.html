@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GameCore Party — Quick Social Game Lobby</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">GC</span>
+          <div>
+            <h1 class="brand-title">GameCore Party</h1>
+            <p class="brand-subtitle">Quick social games with friends</p>
+          </div>
+        </div>
+        <div id="topbar-meta" class="topbar-meta hidden">
+          <span id="connection-pill" class="conn-pill conn-live" aria-live="polite">
+            <span class="conn-dot"></span>
+            <span id="connection-label">Live</span>
+          </span>
+          <span id="room-pill" class="room-pill">Room ----</span>
+        </div>
+      </header>
+
+      <div id="connection-banner" class="banner banner-warn hidden" role="status" aria-live="assertive">
+        <div>
+          <strong>Connection lost.</strong>
+          <span id="connection-banner-text">Trying to reconnect to your room...</span>
+        </div>
+        <button id="retry-sync-btn" type="button" class="btn btn-sm btn-outline">Retry now</button>
+      </div>
+
+      <div id="toast-banner" class="banner banner-info hidden" role="status" aria-live="polite"></div>
+
+      <!-- LANDING SCREEN -->
+      <main id="landing-view" class="card stack-lg">
+        <div class="hero-copy">
+          <span class="pill pill-accent">6 Party Games · Instant Room Sync</span>
+          <h2>Play quick social games with friends</h2>
+          <p class="muted">
+            Create a room, share the invite link, pick from Majority Match, Odd Word Out, Mafia,
+            Movie Match, Most Likely To, or Wavelength Dial, and play right on your phones.
+          </p>
+        </div>
+
+        <div id="landing-error" class="alert alert-error hidden" role="alert"></div>
+
+        <div id="invite-notice" class="alert alert-invite hidden">
+          You were invited to join room <strong id="invite-code-preview"></strong>. Enter your name
+          below to hop in!
+        </div>
+
+        <div class="field">
+          <label for="display-name">Your display name</label>
+          <input
+            id="display-name"
+            type="text"
+            maxlength="24"
+            autocomplete="nickname"
+            placeholder="e.g. Alex"
+          />
+        </div>
+
+        <div class="landing-actions">
+          <section id="join-panel" class="subcard stack-sm">
+            <h3>Join a room</h3>
+            <div class="join-row">
+              <label for="room-code-input" class="sr-only">Room code</label>
+              <input
+                id="room-code-input"
+                type="text"
+                maxlength="8"
+                autocapitalize="characters"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="CODE"
+                class="code-input"
+              />
+              <button id="join-room-btn" type="button" class="btn btn-primary">Join Room</button>
+            </div>
+          </section>
+
+          <div class="divider"><span>or</span></div>
+
+          <section id="create-panel" class="subcard stack-sm">
+            <h3>Host a new room</h3>
+            <p class="muted small">Get a short room code and invite link to share with friends.</p>
+            <button id="create-room-btn" type="button" class="btn btn-secondary btn-full">
+              Create Room
+            </button>
+          </section>
+        </div>
+      </main>
+
+      <!-- ROOM SCREEN -->
+      <main id="room-view" class="stack-md hidden">
+        <!-- Phase & Next Action Card -->
+        <section class="card phase-card" aria-live="polite">
+          <div class="phase-header">
+            <span id="phase-badge" class="pill pill-phase">Lobby</span>
+            <button id="leave-room-btn" type="button" class="btn btn-ghost btn-sm">Leave</button>
+          </div>
+          <p id="next-action-text" class="next-action">Next: Toggle Ready when you're set.</p>
+        </section>
+
+        <div id="room-error" class="alert alert-error hidden" role="alert"></div>
+
+        <!-- LOBBY PHASE -->
+        <section id="lobby-section" class="card stack-md hidden">
+          <div class="invite-box">
+            <div>
+              <span class="label-sm">Room Code</span>
+              <div id="lobby-room-code" class="big-code">----</div>
+            </div>
+            <div class="invite-controls">
+              <label for="invite-link-input" class="sr-only">Invite link</label>
+              <input id="invite-link-input" type="text" readonly class="invite-input" />
+              <button id="copy-invite-btn" type="button" class="btn btn-primary btn-sm">
+                Copy Invite Link
+              </button>
+            </div>
+          </div>
+
+          <!-- Game Selector -->
+          <div class="stack-xs">
+            <div class="section-row">
+              <h3>Choose Game</h3>
+              <span id="game-selector-hint" class="muted small"></span>
+            </div>
+            <div id="game-catalog-grid" class="game-grid"></div>
+            <p id="selected-game-summary" class="muted small"></p>
+
+            <div id="movie-vibe-box" class="subcard stack-xs hidden">
+              <label for="movie-vibe-select" class="label-sm">Movie Vibe Option</label>
+              <select id="movie-vibe-select" class="select-input"></select>
+            </div>
+          </div>
+
+          <div class="stack-xs">
+            <div class="section-row">
+              <h3>Players (<span id="lobby-player-count">0</span>)</h3>
+              <span id="lobby-ready-summary" class="muted small"></span>
+            </div>
+            <ul id="lobby-player-list" class="player-list"></ul>
+          </div>
+
+          <div class="action-bar">
+            <button id="ready-toggle-btn" type="button" class="btn btn-secondary btn-lg">
+              Ready Up
+            </button>
+            <button id="start-game-btn" type="button" class="btn btn-primary btn-lg hidden">
+              Start Game
+            </button>
+          </div>
+          <p id="start-hint" class="muted small text-center"></p>
+        </section>
+
+        <!-- MAJORITY MATCH: VOTING -->
+        <section id="voting-section" class="card stack-md hidden">
+          <div class="timer-row">
+            <span id="voting-round-label" class="label-sm">Round 1 of 3</span>
+            <span id="voting-timer-label" class="timer-pill">25s</span>
+          </div>
+          <div class="timer-track" aria-hidden="true">
+            <div id="voting-timer-bar" class="timer-fill"></div>
+          </div>
+
+          <h2 id="question-prompt" class="question-prompt">Loading question...</h2>
+
+          <div class="choices-grid">
+            <button id="choice-a-btn" type="button" class="choice-card" data-choice="A">
+              <span class="choice-key">A</span>
+              <span id="choice-a-text" class="choice-text">Option A</span>
+              <span class="choice-badge hidden">Your pick</span>
+            </button>
+
+            <button id="choice-b-btn" type="button" class="choice-card" data-choice="B">
+              <span class="choice-key">B</span>
+              <span id="choice-b-text" class="choice-text">Option B</span>
+              <span class="choice-badge hidden">Your pick</span>
+            </button>
+          </div>
+
+          <div class="stack-xs">
+            <div class="section-row">
+              <span class="label-sm">Vote Status</span>
+              <span id="vote-progress-text" class="muted small">0 / 0 voted</span>
+            </div>
+            <ul id="voting-player-list" class="chip-list"></ul>
+          </div>
+        </section>
+
+        <!-- MAJORITY MATCH: REVEAL -->
+        <section id="reveal-section" class="card stack-md hidden">
+          <div id="reveal-outcome-banner" class="outcome-banner">
+            <h2 id="reveal-outcome-title">Majority Wins!</h2>
+            <p id="reveal-outcome-subtitle" class="muted"></p>
+          </div>
+
+          <p id="reveal-question-text" class="muted small"></p>
+
+          <div class="results-bars stack-sm">
+            <div id="result-row-a" class="result-card">
+              <div class="result-top">
+                <span class="result-choice-label">
+                  <strong>A</strong> · <span id="result-a-label"></span>
+                </span>
+                <span id="result-a-count" class="result-count">0 votes</span>
+              </div>
+              <div class="result-track">
+                <div id="result-a-bar" class="result-fill"></div>
+              </div>
+              <div id="result-a-voters" class="voter-chips"></div>
+            </div>
+
+            <div id="result-row-b" class="result-card">
+              <div class="result-top">
+                <span class="result-choice-label">
+                  <strong>B</strong> · <span id="result-b-label"></span>
+                </span>
+                <span id="result-b-count" class="result-count">0 votes</span>
+              </div>
+              <div class="result-track">
+                <div id="result-b-bar" class="result-fill"></div>
+              </div>
+              <div id="result-b-voters" class="voter-chips"></div>
+            </div>
+
+            <div id="result-no-vote-row" class="muted small hidden"></div>
+          </div>
+
+          <div class="stack-xs">
+            <h3>Standings</h3>
+            <ul id="reveal-standings-list" class="player-list"></ul>
+          </div>
+
+          <div class="action-bar">
+            <button id="next-round-btn" type="button" class="btn btn-primary btn-lg hidden">
+              Next Round
+            </button>
+          </div>
+          <p id="reveal-wait-hint" class="muted small text-center"></p>
+        </section>
+
+        <!-- DYNAMIC GAME STAGE (Odd Word Out, Mafia, Movie Match, Most Likely To, Wavelength) -->
+        <section id="custom-game-section" class="card stack-md hidden"></section>
+
+        <!-- LIVE CLUE & CHAT FEED -->
+        <section id="chat-section" class="card stack-sm hidden">
+          <div class="section-row">
+            <h3>Clues &amp; Room Chat</h3>
+            <span class="muted small">Live sync</span>
+          </div>
+          <ul id="chat-messages" class="chat-list"></ul>
+          <form id="chat-form" class="join-row">
+            <label for="chat-input" class="sr-only">Send a clue or message</label>
+            <input
+              id="chat-input"
+              type="text"
+              maxlength="180"
+              placeholder="Send a clue or chat..."
+              autocomplete="off"
+            />
+            <button id="chat-send-btn" type="submit" class="btn btn-secondary">Send</button>
+          </form>
+        </section>
+
+        <!-- FINISHED PHASE -->
+        <section id="finished-section" class="card stack-md hidden">
+          <div class="winner-banner">
+            <span class="pill pill-gold">Final Scoreboard</span>
+            <h2 id="winner-headline">Winner!</h2>
+            <p id="winner-subtext" class="muted"></p>
+          </div>
+
+          <ul id="scoreboard-list" class="player-list"></ul>
+
+          <div id="finished-extra-box" class="stack-xs hidden"></div>
+
+          <div class="action-bar">
+            <button id="play-again-btn" type="button" class="btn btn-primary btn-lg hidden">
+              Return to Lobby (Play Again)
+            </button>
+          </div>
+          <p id="finished-wait-hint" class="muted small text-center"></p>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
