@@ -7,6 +7,7 @@ import {
   MOVIES,
   MOVIE_VIBES,
   MOST_LIKELY_PROMPTS,
+  QUESTION_SOURCES,
   ROUND_OPTIONS,
   SPECTRUMS,
   TRIVIA_TF,
@@ -14,11 +15,13 @@ import {
   pickFromPool,
   shuffleList,
 } from './gameData.js';
+import { createQuestionStore } from './questionStore.js';
 import { createRoomStore } from './roomStore.js';
 
 export const TOTAL_ROUNDS = 3;
 export const DEFAULT_ROUND_DURATION_MS = 25_000;
-export const ROOM_TTL_MS = 2 * 60 * 60 * 1000;
+export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;
+export const EMPTY_ROOM_TTL_MS = 24 * 60 * 60 * 1000;
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const CODE_LENGTH = 4;
 const MAX_NAME_LENGTH = 24;
@@ -49,6 +52,96 @@ export function normalizeRoomCode(raw) {
   return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
+function cleanText(raw, maxLen = 140) {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().replace(/\s+/g, ' ').slice(0, maxLen);
+}
+
+/**
+ * Validates and normalizes a custom question payload for a supported game type.
+ * @param {string} gameType
+ * @param {object} raw
+ */
+export function validateAndFormatCustomQuestion(gameType, raw = {}) {
+  const meta = GAME_CATALOG[gameType];
+  if (!meta || !meta.supportsCustomQuestions) {
+    throw new GameError('UNSUPPORTED_CUSTOM_GAME', 'Custom questions are not supported for this game.', 400);
+  }
+
+  if (gameType === 'mostlikely') {
+    const prompt = cleanText(raw.prompt, 140);
+    if (!prompt) throw new GameError('INVALID_QUESTION', 'Enter a "Most Likely To" prompt.', 400);
+    return { data: { prompt }, preview: prompt };
+  }
+
+  if (gameType === 'majority') {
+    const prompt = cleanText(raw.prompt, 140);
+    const choiceA = cleanText(raw.choiceA, 60);
+    const choiceB = cleanText(raw.choiceB, 60);
+    if (!prompt || !choiceA || !choiceB) {
+      throw new GameError('INVALID_QUESTION', 'Enter a question prompt and both choices A and B.', 400);
+    }
+    return { data: { prompt, choiceA, choiceB }, preview: `${prompt} (${choiceA} / ${choiceB})` };
+  }
+
+  if (gameType === 'mindmeld') {
+    const prompt = cleanText(raw.prompt, 100);
+    if (!prompt) throw new GameError('INVALID_QUESTION', 'Enter a Mind Meld category prompt.', 400);
+    return { data: { prompt }, preview: prompt };
+  }
+
+  if (gameType === 'bluff') {
+    const prompt = cleanText(raw.prompt, 140);
+    const answer = cleanText(raw.answer, 60);
+    const category = cleanText(raw.category, 40) || 'Custom';
+    if (!prompt || !answer) {
+      throw new GameError('INVALID_QUESTION', 'Enter a trivia prompt and the real answer.', 400);
+    }
+    return { data: { prompt, answer, category }, preview: `${prompt} [${answer}]` };
+  }
+
+  if (gameType === 'factfiction') {
+    const statement = cleanText(raw.statement, 160);
+    if (!statement || typeof raw.answer !== 'boolean') {
+      throw new GameError('INVALID_QUESTION', 'Enter a statement and choose True or False.', 400);
+    }
+    const note = cleanText(raw.note, 140) || (raw.answer ? 'True!' : 'False!');
+    return {
+      data: { statement, answer: raw.answer, note },
+      preview: `${statement} (${raw.answer ? 'True' : 'False'})`,
+    };
+  }
+
+  if (gameType === 'oddword') {
+    const normal = cleanText(raw.normal, 40);
+    const odd = cleanText(raw.odd, 40);
+    const hint = cleanText(raw.hint, 40) || 'Custom';
+    if (!normal || !odd || normal.toLowerCase() === odd.toLowerCase()) {
+      throw new GameError('INVALID_QUESTION', 'Enter two different related words.', 400);
+    }
+    return { data: { normal, odd, hint }, preview: `${normal} vs ${odd}` };
+  }
+
+  if (gameType === 'wavelength') {
+    const left = cleanText(raw.left, 40);
+    const right = cleanText(raw.right, 40);
+    if (!left || !right) {
+      throw new GameError('INVALID_QUESTION', 'Enter both Left and Right spectrum labels.', 400);
+    }
+    return { data: { left, right }, preview: `${left} ↔ ${right}` };
+  }
+
+  throw new GameError('UNSUPPORTED_CUSTOM_GAME', 'Custom questions are not supported for this game.', 400);
+}
+
+function toEngineItem(gameType, id, data) {
+  if (gameType === 'mostlikely') return { id, text: data.prompt };
+  if (gameType === 'majority') {
+    return { id, prompt: data.prompt, choices: { A: data.choiceA, B: data.choiceB } };
+  }
+  return { id, ...data };
+}
+
 /**
  * Async multiplayer game engine backed by MemoryRoomStore or MongoRoomStore.
  */
@@ -59,6 +152,7 @@ export class GameEngine {
   constructor(options = {}) {
     this.roundDurationMs = options.roundDurationMs ?? DEFAULT_ROUND_DURATION_MS;
     this.roomTtlMs = options.roomTtlMs ?? ROOM_TTL_MS;
+    this.emptyRoomTtlMs = options.emptyRoomTtlMs ?? EMPTY_ROOM_TTL_MS;
     this.onChange = options.onChange ?? (() => {});
     this.store =
       options.store ||
@@ -66,14 +160,31 @@ export class GameEngine {
         mongoUri: options.mongoUri,
         dbName: options.dbName,
         ttlMs: this.roomTtlMs,
+        emptyTtlMs: this.emptyRoomTtlMs,
         mongoClient: options.mongoClient,
       });
+    this.questionStore =
+      options.questionStore ||
+      (options.store && !options.mongoUri && !options.mongoClient
+        ? options.store.injectedClient
+          ? createQuestionStore({
+              mongoUri: options.store.uri,
+              dbName: options.store.dbName,
+              mongoClient: options.store.injectedClient,
+            })
+          : createQuestionStore({ mongoUri: '' })
+        : createQuestionStore({
+            mongoUri: options.mongoUri,
+            dbName: options.dbName,
+            mongoClient: options.mongoClient,
+          }));
     /** @type {Map<string, NodeJS.Timeout>} */
     this.timers = new Map();
   }
 
   async init() {
     await this.store.init();
+    await this.questionStore.init();
   }
 
   _touch(room) {
@@ -273,12 +384,20 @@ export class GameEngine {
         code,
         hostId: host.id,
         gameType: 'majority',
-        gameOptions: { movieVibe: 'all', rounds: TOTAL_ROUNDS },
+        gameOptions: {
+          movieVibe: 'all',
+          rounds: TOTAL_ROUNDS,
+          allowCustomQuestions: false,
+          questionSource: 'mixed',
+        },
         phase: 'lobby',
         round: 0,
         totalRounds: TOTAL_ROUNDS,
         stoppedEarly: false,
+        preserveRoom: false,
+        emptySince: null,
         players: [host],
+        customQuestions: [],
         kickedIds: [],
         chat: [],
         questions: [],
@@ -310,6 +429,10 @@ export class GameEngine {
           409,
         );
       }
+      if (r.players.length === 0 || !r.players.some((p) => p.id === r.hostId)) {
+        r.hostId = player.id;
+      }
+      r.emptySince = null;
       r.players.push(player);
       this._touch(r);
     });
@@ -375,6 +498,61 @@ export class GameEngine {
           r.gameOptions.rounds = numRounds;
         }
       }
+      if (gameOptions && typeof gameOptions.preserveRoom === 'boolean') {
+        r.preserveRoom = gameOptions.preserveRoom;
+      }
+      if (gameOptions && typeof gameOptions.allowCustomQuestions === 'boolean') {
+        r.gameOptions.allowCustomQuestions = gameOptions.allowCustomQuestions;
+      }
+      if (gameOptions && typeof gameOptions.questionSource === 'string') {
+        if (QUESTION_SOURCES.some((s) => s.id === gameOptions.questionSource)) {
+          r.gameOptions.questionSource = gameOptions.questionSource;
+        }
+      }
+      this._touch(r);
+    });
+  }
+
+  async submitCustomQuestion(rawCode, playerId, playerToken, gameType, payload) {
+    const code = this._getRoomCodeOrThrow(rawCode);
+    const currentRoom = await this.store.get(code);
+    if (!currentRoom) {
+      throw new GameError(
+        'ROOM_NOT_FOUND',
+        `Room "${code}" was not found. Check the code or create a new room.`,
+        404,
+      );
+    }
+    this._getPlayerOrThrow(currentRoom, playerId, playerToken);
+    if (currentRoom.phase !== 'lobby') {
+      throw new GameError('WRONG_PHASE', 'Custom questions can only be added in the lobby.', 409);
+    }
+    if (!currentRoom.gameOptions?.allowCustomQuestions && currentRoom.hostId !== playerId) {
+      throw new GameError(
+        'CUSTOM_QUESTIONS_DISABLED',
+        'The host has not enabled player-submitted questions yet.',
+        403,
+      );
+    }
+
+    const targetGame = gameType || currentRoom.gameType;
+    const { data, preview } = validateAndFormatCustomQuestion(targetGame, payload);
+    const savedDoc = await this.questionStore.create({
+      gameType: targetGame,
+      data,
+      roomCode: currentRoom.code,
+    });
+
+    return this._mutateRoom(code, (r) => {
+      this._getPlayerOrThrow(r, playerId, playerToken);
+      if (!Array.isArray(r.customQuestions)) r.customQuestions = [];
+      r.customQuestions.push({
+        id: savedDoc.id,
+        gameType: targetGame,
+        data: savedDoc.data,
+        preview,
+        createdAt: savedDoc.createdAt,
+      });
       this._touch(r);
     });
   }
@@ -431,10 +609,86 @@ export class GameEngine {
           : `Waiting for ${unready.length} players to ready up`;
       return { ok: false, reason: label };
     }
+    if (
+      meta.supportsCustomQuestions &&
+      room.gameOptions?.questionSource === 'room_only' &&
+      !(room.customQuestions || []).some((q) => q.gameType === room.gameType)
+    ) {
+      return { ok: false, reason: 'Add at least 1 custom question for this room first' };
+    }
     return { ok: true, reason: 'Everyone is ready' };
   }
 
+  _selectItemsForGame(room, gameType, roundCount, builtInPool, recentSet, savedCustomItems = []) {
+    const source = room.gameOptions?.questionSource || 'mixed';
+    const roomItems = (room.customQuestions || [])
+      .filter((q) => q.gameType === gameType)
+      .map((q) => toEngineItem(gameType, q.id, q.data));
+    const roomIds = new Set(roomItems.map((q) => q.id));
+    const savedItems = savedCustomItems
+      .filter((q) => q.gameType === gameType && !roomIds.has(q.id))
+      .map((q) => toEngineItem(gameType, q.id, q.data));
+
+    if (source === 'builtin') {
+      return pickFromPool(builtInPool, roundCount, recentSet);
+    }
+    if (source === 'room_only') {
+      if (roomItems.length === 0) {
+        throw new GameError(
+          'NO_CUSTOM_QUESTIONS',
+          'Add at least 1 custom question in this room (or switch Question Source).',
+          409,
+        );
+      }
+      return pickFromPool(roomItems, Math.min(roundCount, roomItems.length), recentSet);
+    }
+    if (source === 'custom') {
+      const customPool = [...roomItems, ...savedItems];
+      if (customPool.length === 0) {
+        throw new GameError(
+          'NO_CUSTOM_QUESTIONS',
+          'No custom questions found yet. Add questions in the lobby or switch Question Source to Mixed.',
+          409,
+        );
+      }
+      const pickedRoom = pickFromPool(roomItems, roundCount, recentSet);
+      if (pickedRoom.length >= roundCount) return pickedRoom;
+      const used = new Set(pickedRoom.map((x) => x.id));
+      const fillSaved = pickFromPool(
+        savedItems.filter((x) => !used.has(x.id)),
+        roundCount - pickedRoom.length,
+        recentSet,
+      );
+      return [...pickedRoom, ...fillSaved];
+    }
+
+    // 'mixed' (default): prioritize room custom, then saved custom, then built-in
+    const pickedRoom = pickFromPool(roomItems, roundCount, recentSet);
+    if (pickedRoom.length >= roundCount) return pickedRoom;
+    const pickedSaved = pickFromPool(savedItems, roundCount - pickedRoom.length, recentSet);
+    const customPicked = [...pickedRoom, ...pickedSaved];
+    if (customPicked.length >= roundCount) return customPicked;
+    const fillBuiltIn = pickFromPool(builtInPool, roundCount - customPicked.length, recentSet);
+    return shuffleList([...customPicked, ...fillBuiltIn]);
+  }
+
   async startGame(rawCode, playerId, playerToken) {
+    const code = this._getRoomCodeOrThrow(rawCode);
+    const snapshot = await this.store.get(code);
+    if (!snapshot) {
+      throw new GameError(
+        'ROOM_NOT_FOUND',
+        `Room "${code}" was not found. Check the code or create a new room.`,
+        404,
+      );
+    }
+    const source = snapshot.gameOptions?.questionSource || 'mixed';
+    const meta = GAME_CATALOG[snapshot.gameType];
+    const savedCustom =
+      meta?.supportsCustomQuestions && (source === 'custom' || source === 'mixed')
+        ? await this.questionStore.list({ gameType: snapshot.gameType, onlyEnabled: true })
+        : [];
+
     return this._mutateRoom(rawCode, (r) => {
       this._getPlayerOrThrow(r, playerId, playerToken);
       if (r.hostId !== playerId) {
@@ -456,7 +710,8 @@ export class GameEngine {
         : TOTAL_ROUNDS;
 
       if (r.gameType === 'majority') {
-        const chosen = pickQuestions(roundCount, recentSet);
+        const builtInPool = pickQuestions(36, new Set());
+        const chosen = this._selectItemsForGame(r, 'majority', roundCount, builtInPool, recentSet, savedCustom);
         for (const q of chosen) recentSet.add(q.id);
         if (recentSet.size >= 24) {
           recentSet.clear();
@@ -471,7 +726,7 @@ export class GameEngine {
       }
 
       if (r.gameType === 'oddword') {
-        const pairs = pickFromPool(WORD_PAIRS, roundCount, recentSet);
+        const pairs = this._selectItemsForGame(r, 'oddword', roundCount, WORD_PAIRS, recentSet, savedCustom);
         for (const p of pairs) recentSet.add(p.id);
         r.recentQuestionIds = [...recentSet];
         r.totalRounds = pairs.length;
@@ -499,7 +754,7 @@ export class GameEngine {
 
       if (r.gameType === 'mostlikely') {
         const promptObjects = MOST_LIKELY_PROMPTS.map((text, idx) => ({ id: `ml-${idx}`, text }));
-        const picked = pickFromPool(promptObjects, roundCount, recentSet);
+        const picked = this._selectItemsForGame(r, 'mostlikely', roundCount, promptObjects, recentSet, savedCustom);
         for (const p of picked) recentSet.add(p.id);
         r.recentQuestionIds = [...recentSet];
         r.totalRounds = picked.length;
@@ -509,7 +764,7 @@ export class GameEngine {
       }
 
       if (r.gameType === 'wavelength') {
-        const picked = pickFromPool(SPECTRUMS, roundCount, recentSet);
+        const picked = this._selectItemsForGame(r, 'wavelength', roundCount, SPECTRUMS, recentSet, savedCustom);
         for (const s of picked) recentSet.add(s.id);
         r.recentQuestionIds = [...recentSet];
         r.totalRounds = picked.length;
@@ -522,7 +777,7 @@ export class GameEngine {
       }
 
       if (r.gameType === 'bluff') {
-        const picked = pickFromPool(BLUFF_PROMPTS, roundCount, recentSet);
+        const picked = this._selectItemsForGame(r, 'bluff', roundCount, BLUFF_PROMPTS, recentSet, savedCustom);
         for (const b of picked) recentSet.add(b.id);
         r.recentQuestionIds = [...recentSet];
         r.totalRounds = picked.length;
@@ -532,7 +787,7 @@ export class GameEngine {
       }
 
       if (r.gameType === 'mindmeld') {
-        const picked = pickFromPool(MIND_MELD_PROMPTS, roundCount, recentSet);
+        const picked = this._selectItemsForGame(r, 'mindmeld', roundCount, MIND_MELD_PROMPTS, recentSet, savedCustom);
         for (const m of picked) recentSet.add(m.id);
         r.recentQuestionIds = [...recentSet];
         r.totalRounds = picked.length;
@@ -542,7 +797,7 @@ export class GameEngine {
       }
 
       if (r.gameType === 'factfiction') {
-        const picked = pickFromPool(TRIVIA_TF, roundCount, recentSet);
+        const picked = this._selectItemsForGame(r, 'factfiction', roundCount, TRIVIA_TF, recentSet, savedCustom);
         for (const t of picked) recentSet.add(t.id);
         r.recentQuestionIds = [...recentSet];
         r.totalRounds = picked.length;
@@ -1666,7 +1921,19 @@ export class GameEngine {
       r.players = r.players.filter((p) => p.id !== player.id);
       delete r.votes[player.id];
 
-      if (r.players.length === 0) return 'DELETE';
+      if (r.players.length === 0) {
+        r.emptySince = Date.now();
+        r.phase = 'lobby';
+        r.round = 0;
+        r.questions = [];
+        r.votes = {};
+        r.roundEndsAt = null;
+        r.roundResult = null;
+        r.stoppedEarly = false;
+        r.game = null;
+        this._touch(r);
+        return;
+      }
 
       if (r.hostId === player.id) r.hostId = r.players[0].id;
       if (r.gameType === 'majority' && r.phase === 'voting' && Object.keys(r.votes).length >= r.players.length) {
@@ -1674,6 +1941,16 @@ export class GameEngine {
         return;
       }
       this._touch(r);
+    });
+  }
+
+  async closeRoom(rawCode, playerId, playerToken) {
+    return this._mutateRoom(rawCode, (r) => {
+      this._getPlayerOrThrow(r, playerId, playerToken);
+      if (r.hostId !== playerId) {
+        throw new GameError('HOST_ONLY', 'Only the host can delete this room.', 403);
+      }
+      return 'DELETE';
     });
   }
 
@@ -1893,6 +2170,15 @@ export class GameEngine {
       catalog: Object.values(GAME_CATALOG),
       movieVibes: MOVIE_VIBES,
       roundOptions: ROUND_OPTIONS,
+      questionSources: QUESTION_SOURCES,
+      customQuestions: (room.customQuestions || []).map((q) => ({
+        id: q.id,
+        gameType: q.gameType,
+        preview: q.preview,
+        createdAt: q.createdAt,
+      })),
+      preserveRoom: Boolean(room.preserveRoom),
+      emptySince: room.emptySince || null,
       phase: room.phase,
       round: room.round,
       totalRounds: room.totalRounds,
@@ -1931,12 +2217,13 @@ export class GameEngine {
   }
 
   async cleanupExpiredRooms(now = Date.now()) {
-    await this.store.cleanupExpired(now - this.roomTtlMs);
+    await this.store.cleanupExpired(now, this.roomTtlMs, this.emptyRoomTtlMs);
   }
 
   async shutdown() {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     await this.store.close();
+    await this.questionStore.close();
   }
 }

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { GameEngine, GameError } from '../src/gameEngine.js';
 import { MemoryRoomStore, MongoRoomStore } from '../src/roomStore.js';
+import { MemoryQuestionStore } from '../src/questionStore.js';
 import { createAppServer } from '../src/server.js';
 
 function createMockMongoClient() {
@@ -40,10 +41,12 @@ function createMockMongoClient() {
     },
     async deleteMany(filter) {
       let deletedCount = 0;
-      const lt = filter?.updatedAt?.$lt;
-      if (typeof lt === 'number') {
+      const lteDate = filter?.expiresAt?.$lte;
+      const nePreserve = filter?.preserveRoom?.$ne;
+      if (lteDate instanceof Date) {
         for (const [k, v] of docs.entries()) {
-          if (v.updatedAt < lt) {
+          if (nePreserve === true && v.preserveRoom === true) continue;
+          if (v.expiresAt instanceof Date && v.expiresAt.getTime() <= lteDate.getTime()) {
             docs.delete(k);
             deletedCount += 1;
           }
@@ -53,6 +56,26 @@ function createMockMongoClient() {
     },
     async countDocuments() {
       return docs.size;
+    },
+    find(filter = {}) {
+      let items = Array.from(docs.values()).filter((doc) => {
+        for (const [k, v] of Object.entries(filter || {})) {
+          if (doc[k] !== v) return false;
+        }
+        return true;
+      });
+      return {
+        sort(spec = {}) {
+          const [[field, dir]] = Object.entries(spec);
+          if (field) {
+            items.sort((a, b) => (a[field] - b[field]) * (dir >= 0 ? 1 : -1));
+          }
+          return this;
+        },
+        async toArray() {
+          return items.map((d) => structuredClone(d));
+        },
+      };
     },
   };
 
@@ -794,6 +817,407 @@ test('Host transfer, configurable rounds (5), early stop (/stop), and new games 
     ).json();
     assert.equal(ffReveal.state.phase, 'reveal');
     assert.equal(ffReveal.state.players.some((p) => p.score === 2), true);
+  } finally {
+    await closeAll();
+  }
+});
+
+test('Room retention defaults to auto-delete 24h after all players leave, supports preserveRoom, and allows host /close', async () => {
+  const oneDayMs = 24 * 60 * 60 * 1000;
+  const mockClient = createMockMongoClient();
+  const store = new MongoRoomStore({ uri: 'mongodb://mock/gamecore', client: mockClient });
+  const engine = new GameEngine({ store, emptyRoomTtlMs: oneDayMs, roomTtlMs: oneDayMs });
+  await engine.init();
+
+  // 1. Default room: preserveRoom=false -> empty after all leave -> auto-deleted after 24h
+  const { room: autoRoom, player: p1 } = await engine.createRoom('Alice');
+  assert.equal(autoRoom.preserveRoom, false);
+  const { player: p2 } = await engine.joinRoom(autoRoom.code, 'Bob');
+  await engine.leaveRoom(autoRoom.code, p1.id, p1.token);
+  await engine.leaveRoom(autoRoom.code, p2.id, p2.token);
+
+  const emptyDoc = await store.get(autoRoom.code);
+  assert.equal(emptyDoc.players.length, 0);
+  assert.equal(typeof emptyDoc.emptySince, 'number');
+
+  // Before 24h: room still exists
+  await engine.cleanupExpiredRooms(emptyDoc.emptySince + oneDayMs - 1000);
+  assert.ok(await store.get(autoRoom.code));
+
+  // At 24h+: auto-deleted
+  await engine.cleanupExpiredRooms(emptyDoc.emptySince + oneDayMs + 1000);
+  assert.equal(await store.get(autoRoom.code), null);
+
+  // 2. Preserved room: preserveRoom=true -> survives past 24h -> next joiner becomes host
+  const { room: keptRoom, player: hostA } = await engine.createRoom('Keeper');
+  await engine.selectGame(keptRoom.code, hostA.id, hostA.token, 'majority', { preserveRoom: true });
+  await engine.leaveRoom(keptRoom.code, hostA.id, hostA.token);
+  const keptEmpty = await store.get(keptRoom.code);
+  assert.equal(keptEmpty.preserveRoom, true);
+
+  await engine.cleanupExpiredRooms(keptEmpty.emptySince + oneDayMs * 7);
+  assert.ok(await store.get(keptRoom.code));
+
+  const { room: rejoinedRoom, player: newcomer } = await engine.joinRoom(keptRoom.code, 'Newcomer');
+  assert.equal(rejoinedRoom.hostId, newcomer.id);
+  assert.equal(rejoinedRoom.emptySince, null);
+
+  await engine.shutdown();
+
+  // 3. Host /close deletes room immediately and emits event: closed over SSE
+  const { server, closeAll } = createAppServer({ store: new MemoryRoomStore() });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const h = await (
+      await fetch(`${base}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Host' }),
+      })
+    ).json();
+    const g = await (
+      await fetch(`${base}/api/rooms/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: h.roomCode, name: 'Guest' }),
+      })
+    ).json();
+
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(
+      `${base}/api/rooms/${h.roomCode}/events?playerId=${g.playerId}&playerToken=${g.playerToken}`,
+      { signal: sseAbort.signal },
+    );
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+
+    // Guest cannot /close
+    const forbidden = await fetch(`${base}/api/rooms/${h.roomCode}/close`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: g.playerId, playerToken: g.playerToken }),
+    });
+    assert.equal(forbidden.status, 403);
+
+    // Host closes & deletes room
+    const closedRes = await fetch(`${base}/api/rooms/${h.roomCode}/close`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: h.playerId, playerToken: h.playerToken }),
+    });
+    assert.equal(closedRes.status, 200);
+
+    let sseText = '';
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && !sseText.includes('event: closed')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseText += decoder.decode(value, { stream: true });
+    }
+    assert.match(sseText, /event: closed/);
+
+    const missing = await fetch(
+      `${base}/api/rooms/${h.roomCode}/state?playerId=${g.playerId}&playerToken=${g.playerToken}`,
+    );
+    assert.equal(missing.status, 404);
+    sseAbort.abort();
+  } finally {
+    await closeAll();
+  }
+});
+
+test('Anonymous custom questions, question sources, and single-account Admin CRUD work end-to-end', async () => {
+  const questionStore = new MemoryQuestionStore();
+  const { server, closeAll } = createAppServer({
+    roundDurationMs: 4000,
+    store: new MemoryRoomStore(),
+    questionStore,
+    adminConfig: {
+      username: 'admin',
+      password: 'secret-admin-password',
+      secret: 'unit-test-secret',
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1. Create room and join guest
+    const hostRes = await fetch(`${base}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'HostA' }),
+    });
+    assert.equal(hostRes.status, 201);
+    const host = await hostRes.json();
+
+    const guestRes = await fetch(`${base}/api/rooms/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: host.roomCode, name: 'GuestB' }),
+    });
+    assert.equal(guestRes.status, 200);
+    const guest = await guestRes.json();
+
+    // Select Most Likely To (allowCustomQuestions starts false)
+    const selectRes = await fetch(`${base}/api/rooms/${host.roomCode}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        playerId: host.playerId,
+        playerToken: host.playerToken,
+        gameType: 'mostlikely',
+        gameOptions: { rounds: 3 },
+      }),
+    });
+    assert.equal(selectRes.status, 200);
+
+    // Guest is blocked from submitting custom questions until host enables it
+    const blockedSub = await fetch(`${base}/api/rooms/${host.roomCode}/questions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        playerId: guest.playerId,
+        playerToken: guest.playerToken,
+        gameType: 'mostlikely',
+        data: { prompt: 'Who brings snacks to every call?' },
+      }),
+    });
+    assert.equal(blockedSub.status, 403);
+    const blockedBody = await blockedSub.json();
+    assert.equal(blockedBody.error.code, 'CUSTOM_QUESTIONS_DISABLED');
+
+    // Host enables anonymous custom questions + room_only mode
+    const cfgRes = await fetch(`${base}/api/rooms/${host.roomCode}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        playerId: host.playerId,
+        playerToken: host.playerToken,
+        gameOptions: { allowCustomQuestions: true, questionSource: 'room_only' },
+      }),
+    });
+    assert.equal(cfgRes.status, 200);
+
+    // Cannot start room_only before any room questions exist
+    await fetch(`${base}/api/rooms/${host.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: host.playerId, playerToken: host.playerToken, ready: true }),
+    });
+    await fetch(`${base}/api/rooms/${host.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: guest.playerId, playerToken: guest.playerToken, ready: true }),
+    });
+    const emptyStart = await fetch(`${base}/api/rooms/${host.roomCode}/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: host.playerId, playerToken: host.playerToken }),
+    });
+    assert.equal(emptyStart.status, 409);
+
+    // Guest submits 1 anonymous question
+    const qRes = await fetch(`${base}/api/rooms/${host.roomCode}/questions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        playerId: guest.playerId,
+        playerToken: guest.playerToken,
+        gameType: 'mostlikely',
+        data: { prompt: 'Who forgets they are unmuted on Zoom?' },
+      }),
+    });
+    assert.equal(qRes.status, 200);
+    const qBody = await qRes.json();
+    assert.equal(qBody.state.customQuestions.length, 1);
+    assert.equal(qBody.state.customQuestions[0].gameType, 'mostlikely');
+    assert.equal(qBody.state.customQuestions[0].preview, 'Who forgets they are unmuted on Zoom?');
+    assert.equal(qBody.state.customQuestions[0].playerId, undefined);
+    assert.equal(qBody.state.customQuestions[0].displayName, undefined);
+
+    // State exposes only anonymous preview + id, zero author metadata
+    const stateRes = await fetch(
+      `${base}/api/rooms/${host.roomCode}/state?playerId=${host.playerId}&playerToken=${host.playerToken}`,
+    );
+    const stateData = await stateRes.json();
+    assert.equal(stateData.state.customQuestions.length, 1);
+    assert.equal(stateData.state.customQuestions[0].preview, 'Who forgets they are unmuted on Zoom?');
+    assert.equal('playerId' in stateData.state.customQuestions[0], false);
+    assert.equal('author' in stateData.state.customQuestions[0], false);
+
+    // Start in room_only mode -> caps totalRounds to 1 and uses our custom prompt
+    const started = await fetch(`${base}/api/rooms/${host.roomCode}/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: host.playerId, playerToken: host.playerToken }),
+    });
+    assert.equal(started.status, 200);
+    const startedData = await started.json();
+    assert.equal(startedData.state.totalRounds, 1);
+    assert.equal(startedData.state.game.prompt, 'Who forgets they are unmuted on Zoom?');
+
+    // Admin endpoints require authentication
+    const unauthAdmin = await fetch(`${base}/api/admin/questions`);
+    assert.equal(unauthAdmin.status, 401);
+
+    const badLogin = await fetch(`${base}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'wrong' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    const goodLogin = await fetch(`${base}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'secret-admin-password' }),
+    });
+    assert.equal(goodLogin.status, 200);
+    const loginPayload = await goodLogin.json();
+    assert.equal(loginPayload.authenticated, true);
+    assert.ok(loginPayload.token);
+
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${loginPayload.token}`,
+    };
+
+    // Admin lists stored custom questions
+    const listRes = await fetch(`${base}/api/admin/questions?gameType=mostlikely`, {
+      headers: authHeaders,
+    });
+    assert.equal(listRes.status, 200);
+    const listPayload = await listRes.json();
+    assert.equal(listPayload.questions.length, 1);
+    const storedId = listPayload.questions[0].id;
+    assert.equal(listPayload.questions[0].data.prompt, 'Who forgets they are unmuted on Zoom?');
+
+    // Admin edits the stored question
+    const patchRes = await fetch(`${base}/api/admin/questions/${storedId}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({
+        data: { prompt: 'Who always sends a 3-word reply?' },
+        enabled: true,
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchPayload = await patchRes.json();
+    assert.equal(patchPayload.question.data.prompt, 'Who always sends a 3-word reply?');
+
+    // A second room using questionSource='custom' picks up the edited persistent question!
+    const host2 = await (
+      await fetch(`${base}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'HostTwo' }),
+      })
+    ).json();
+    const guest2 = await (
+      await fetch(`${base}/api/rooms/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: host2.roomCode, name: 'GuestTwo' }),
+      })
+    ).json();
+    await fetch(`${base}/api/rooms/${host2.roomCode}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        playerId: host2.playerId,
+        playerToken: host2.playerToken,
+        gameType: 'mostlikely',
+        gameOptions: { rounds: 3, questionSource: 'custom' },
+      }),
+    });
+    await fetch(`${base}/api/rooms/${host2.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: host2.playerId, playerToken: host2.playerToken, ready: true }),
+    });
+    await fetch(`${base}/api/rooms/${host2.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: guest2.playerId, playerToken: guest2.playerToken, ready: true }),
+    });
+    const start2 = await (
+      await fetch(`${base}/api/rooms/${host2.roomCode}/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId: host2.playerId, playerToken: host2.playerToken }),
+      })
+    ).json();
+    assert.equal(start2.state.totalRounds, 1);
+    assert.equal(start2.state.game.prompt, 'Who always sends a 3-word reply?');
+
+    // Admin disables and then deletes the question
+    const disableRes = await fetch(`${base}/api/admin/questions/${storedId}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(disableRes.status, 200);
+    assert.equal((await disableRes.json()).question.enabled, false);
+
+    const delRes = await fetch(`${base}/api/admin/questions/${storedId}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(delRes.status, 200);
+
+    const afterDel = await (
+      await fetch(`${base}/api/admin/questions`, { headers: authHeaders })
+    ).json();
+    assert.equal(afterDel.questions.length, 0);
+
+    // Mixed and Built-in modes still start cleanly with 0 custom questions
+    const host3 = await (
+      await fetch(`${base}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'HostThree' }),
+      })
+    ).json();
+    const guest3 = await (
+      await fetch(`${base}/api/rooms/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: host3.roomCode, name: 'GuestThree' }),
+      })
+    ).json();
+    await fetch(`${base}/api/rooms/${host3.roomCode}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        playerId: host3.playerId,
+        playerToken: host3.playerToken,
+        gameType: 'mostlikely',
+        gameOptions: { rounds: 3, questionSource: 'mixed' },
+      }),
+    });
+    await fetch(`${base}/api/rooms/${host3.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: host3.playerId, playerToken: host3.playerToken, ready: true }),
+    });
+    await fetch(`${base}/api/rooms/${host3.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: guest3.playerId, playerToken: guest3.playerToken, ready: true }),
+    });
+    const startMixed = await (
+      await fetch(`${base}/api/rooms/${host3.roomCode}/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId: host3.playerId, playerToken: host3.playerToken }),
+      })
+    ).json();
+    assert.equal(startMixed.state.totalRounds, 3);
+    assert.ok(startMixed.state.game.prompt);
   } finally {
     await closeAll();
   }

@@ -1,9 +1,15 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import express from 'express';
 import { metric } from '@vercel/functions';
-import { GameEngine, GameError, normalizeRoomCode } from './gameEngine.js';
+import {
+  GameEngine,
+  GameError,
+  normalizeRoomCode,
+  validateAndFormatCustomQuestion,
+} from './gameEngine.js';
 
 try {
   if (typeof process.loadEnvFile === 'function') {
@@ -67,8 +73,65 @@ export function createAppServer(options = {}) {
     dbName: options.dbName,
     mongoClient: options.mongoClient,
     store: options.store,
+    questionStore: options.questionStore,
     onChange: broadcastRoom,
   });
+
+  const adminUsername = options.adminConfig?.username ?? process.env.ADMIN_USERNAME ?? '';
+  const adminPassword = options.adminConfig?.password ?? process.env.ADMIN_PASSWORD ?? '';
+  const adminSecret =
+    options.adminConfig?.secret ||
+    process.env.ADMIN_SECRET ||
+    crypto.createHash('sha256').update(`${adminUsername}:${adminPassword}:gamecore-admin`).digest('hex');
+
+  const safeEqual = (a, b) => {
+    const ha = crypto.createHash('sha256').update(String(a || '')).digest();
+    const hb = crypto.createHash('sha256').update(String(b || '')).digest();
+    return crypto.timingSafeEqual(ha, hb);
+  };
+
+  const signAdminToken = (username) => {
+    const exp = Date.now() + 12 * 60 * 60 * 1000;
+    const payload = Buffer.from(JSON.stringify({ u: username, exp })).toString('base64url');
+    const sig = crypto.createHmac('sha256', adminSecret).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+  };
+
+  const verifyAdminToken = (token) => {
+    if (!token || !adminUsername || !adminPassword) return null;
+    const dot = token.indexOf('.');
+    if (dot <= 0) return null;
+    const payload = token.slice(0, dot);
+    const sig = token.slice(dot + 1);
+    const expected = crypto.createHmac('sha256', adminSecret).update(payload).digest('base64url');
+    if (!safeEqual(sig, expected)) return null;
+    try {
+      const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+      if (!parsed?.u || parsed.u !== adminUsername || Date.now() > Number(parsed.exp)) return null;
+      return parsed.u;
+    } catch {
+      return null;
+    }
+  };
+
+  const extractAdminToken = (req) => {
+    const auth = req.headers.authorization || '';
+    if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
+    const cookieHeader = req.headers.cookie || '';
+    for (const part of cookieHeader.split(';')) {
+      const [k, ...v] = part.trim().split('=');
+      if (k === 'gc_admin') return decodeURIComponent(v.join('='));
+    }
+    return '';
+  };
+
+  const requireAdmin = (req) => {
+    const user = verifyAdminToken(extractAdminToken(req));
+    if (!user) {
+      throw new GameError('ADMIN_AUTH_REQUIRED', 'Admin sign-in required.', 401);
+    }
+    return user;
+  };
 
   const disconnectGraceMs = options.disconnectGraceMs ?? DISCONNECT_GRACE_MS;
 
@@ -375,6 +438,152 @@ export function createAppServer(options = {}) {
       cancelDisconnectTimer(playerId);
       const code = normalizeRoomCode(req.params.code);
       await engine.leaveRoom(code, playerId, playerToken);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true });
+    }),
+  );
+
+  app.post(
+    '/api/rooms/:code/close',
+    wrap(async (req, res) => {
+      const { playerId, playerToken } = req.body || {};
+      cancelDisconnectTimer(playerId);
+      const code = normalizeRoomCode(req.params.code);
+      await engine.closeRoom(code, playerId, playerToken);
+      metric('rooms.closed', 1, { outcome: 'success' });
+
+      const subs = subscribersByRoom.get(code);
+      if (subs) {
+        for (const sub of subs) {
+          try {
+            sub.res.write(
+              `event: closed\ndata: ${JSON.stringify({ message: 'This room was closed and deleted by the host.' })}\n\n`,
+            );
+            sub.res.end();
+          } catch {
+            // Ignore closed stream.
+          }
+        }
+        subscribersByRoom.delete(code);
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true });
+    }),
+  );
+
+  app.post(
+    '/api/rooms/:code/questions',
+    wrap(async (req, res) => {
+      const { playerId, playerToken, gameType, data } = req.body || {};
+      const room = await engine.submitCustomQuestion(
+        req.params.code,
+        playerId,
+        playerToken,
+        gameType,
+        data,
+      );
+      metric('questions.submitted', 1, { gameType: gameType || room.gameType });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ syncMode, state: engine.serializeForPlayer(room, playerId) });
+    }),
+  );
+
+  /* ---------------- SINGLE-ACCOUNT ADMIN PANEL ---------------- */
+
+  app.get('/api/admin/session', (req, res) => {
+    const user = verifyAdminToken(extractAdminToken(req));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      configured: Boolean(adminUsername && adminPassword),
+      authenticated: Boolean(user),
+      username: user || null,
+    });
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    if (!adminUsername || !adminPassword) {
+      throw new GameError('ADMIN_NOT_CONFIGURED', 'Admin credentials are not configured.', 503);
+    }
+    const { username, password } = req.body || {};
+    if (!safeEqual(username, adminUsername) || !safeEqual(password, adminPassword)) {
+      throw new GameError('INVALID_CREDENTIALS', 'Invalid admin username or password.', 401);
+    }
+    const token = signAdminToken(adminUsername);
+    const secureFlag = req.secure || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+    res.setHeader(
+      'Set-Cookie',
+      `gc_admin=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200${secureFlag}`,
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ authenticated: true, username: adminUsername, token });
+  });
+
+  app.post('/api/admin/logout', (_req, res) => {
+    res.setHeader('Set-Cookie', 'gc_admin=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
+  });
+
+  app.get(
+    '/api/admin/questions',
+    wrap(async (req, res) => {
+      requireAdmin(req);
+      const gameType = typeof req.query.gameType === 'string' && req.query.gameType !== 'all'
+        ? req.query.gameType
+        : null;
+      const questions = await engine.questionStore.list({ gameType });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ questions });
+    }),
+  );
+
+  app.post(
+    '/api/admin/questions',
+    wrap(async (req, res) => {
+      requireAdmin(req);
+      const { gameType, data } = req.body || {};
+      const formatted = validateAndFormatCustomQuestion(gameType, data);
+      const question = await engine.questionStore.create({
+        gameType,
+        data: formatted.data,
+        roomCode: 'ADMIN',
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(201).json({ question });
+    }),
+  );
+
+  app.patch(
+    '/api/admin/questions/:id',
+    wrap(async (req, res) => {
+      requireAdmin(req);
+      const existing = await engine.questionStore.get(req.params.id);
+      if (!existing) {
+        throw new GameError('NOT_FOUND', 'Question not found.', 404);
+      }
+      const patch = {};
+      if (req.body?.data !== undefined) {
+        const formatted = validateAndFormatCustomQuestion(existing.gameType, req.body.data);
+        patch.data = formatted.data;
+      }
+      if (typeof req.body?.enabled === 'boolean') {
+        patch.enabled = req.body.enabled;
+      }
+      const question = await engine.questionStore.update(req.params.id, patch);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ question });
+    }),
+  );
+
+  app.delete(
+    '/api/admin/questions/:id',
+    wrap(async (req, res) => {
+      requireAdmin(req);
+      const deleted = await engine.questionStore.delete(req.params.id);
+      if (!deleted) {
+        throw new GameError('NOT_FOUND', 'Question not found.', 404);
+      }
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true });
     }),

@@ -40,6 +40,21 @@ const ui = {
   roundsSelect: el('rounds-select'),
   movieVibeBox: el('movie-vibe-box'),
   movieVibeSelect: el('movie-vibe-select'),
+  customQuestionsBox: el('custom-questions-box'),
+  customQuestionCount: el('custom-question-count'),
+  questionSourceBadge: el('question-source-badge'),
+  customHostControls: el('custom-host-controls'),
+  allowCustomCheckbox: el('allow-custom-checkbox'),
+  questionSourceSelect: el('question-source-select'),
+  customGuestStatus: el('custom-guest-status'),
+  customQuestionForm: el('custom-question-form'),
+  customQuestionFields: el('custom-question-fields'),
+  submitCustomQuestionBtn: el('submit-custom-question-btn'),
+  customQuestionsList: el('custom-questions-list'),
+  retentionBadge: el('retention-badge'),
+  preserveRoomLabel: el('preserve-room-label'),
+  preserveRoomCheckbox: el('preserve-room-checkbox'),
+  preserveRoomHint: el('preserve-room-hint'),
   lobbyPlayerCount: el('lobby-player-count'),
   lobbyReadySummary: el('lobby-ready-summary'),
   lobbyPlayerList: el('lobby-player-list'),
@@ -94,6 +109,28 @@ const ui = {
   finishedExtraBox: el('finished-extra-box'),
   playAgainBtn: el('play-again-btn'),
   finishedWaitHint: el('finished-wait-hint'),
+
+  hostLeaveModal: el('host-leave-modal'),
+  hostLeaveDesc: el('host-leave-desc'),
+  modalDeleteRoomBtn: el('modal-delete-room-btn'),
+  modalKeepRoomBtn: el('modal-keep-room-btn'),
+  modalCancelLeaveBtn: el('modal-cancel-leave-btn'),
+
+  brandMarkBtn: el('brand-mark-btn'),
+  secretAdminTrigger: el('secret-admin-trigger'),
+  adminModal: el('admin-modal'),
+  adminCloseBtn: el('admin-close-btn'),
+  adminError: el('admin-error'),
+  adminLoginForm: el('admin-login-form'),
+  adminUsername: el('admin-username'),
+  adminPassword: el('admin-password'),
+  adminLoginBtn: el('admin-login-btn'),
+  adminPanelView: el('admin-panel-view'),
+  adminUserLabel: el('admin-user-label'),
+  adminLogoutBtn: el('admin-logout-btn'),
+  adminFilterSelect: el('admin-filter-select'),
+  adminRefreshBtn: el('admin-refresh-btn'),
+  adminQuestionsList: el('admin-questions-list'),
 };
 
 let session = null;
@@ -114,6 +151,9 @@ let dialDraft = 50;
 let clueDraft = '';
 let textDraft = '';
 let lastPhaseKey = '';
+let renderedCustomFormGame = '';
+let adminToken = '';
+let adminEditingId = null;
 
 function createEl(tag, className, text) {
   const node = document.createElement(tag);
@@ -340,6 +380,15 @@ function connectEvents() {
     }
   });
 
+  es.addEventListener('closed', (evt) => {
+    try {
+      const parsed = JSON.parse(evt.data);
+      handleExpiredSession(parsed?.message || 'This room was closed and deleted by the host.');
+    } catch {
+      handleExpiredSession('This room was closed and deleted by the host.');
+    }
+  });
+
   es.onopen = () => {
     if (connectionLost) {
       setConnectionStatus(false);
@@ -358,6 +407,7 @@ function connectEvents() {
 }
 
 function handleExpiredSession(message) {
+  ui.hostLeaveModal.classList.add('hidden');
   disconnectStreams();
   saveSession(null);
   roomState = null;
@@ -720,6 +770,24 @@ function renderLobby(state) {
     ui.movieVibeBox.classList.add('hidden');
   }
 
+  renderCustomQuestionsLobby(state);
+
+  const preserved = Boolean(state.preserveRoom);
+  ui.retentionBadge.textContent = preserved ? 'Preserved' : 'Auto-delete (24h)';
+  ui.retentionBadge.className = `badge ${preserved ? 'badge-ready' : 'badge-wait'}`;
+  ui.preserveRoomCheckbox.checked = preserved;
+  if (state.you.isHost) {
+    ui.preserveRoomLabel.classList.remove('hidden');
+    ui.preserveRoomHint.textContent = preserved
+      ? 'Preserved: room code stays saved even after all players leave.'
+      : 'Default: room auto-deletes 24 hours after all players leave.';
+  } else {
+    ui.preserveRoomLabel.classList.add('hidden');
+    ui.preserveRoomHint.textContent = preserved
+      ? 'Host preserved this room — it will stay open after everyone leaves.'
+      : 'Default: room auto-deletes 24 hours after all players leave.';
+  }
+
   const readyCount = state.players.filter((p) => p.ready).length;
   ui.lobbyPlayerCount.textContent = String(state.players.length);
   ui.lobbyReadySummary.textContent = `${readyCount} / ${state.players.length} ready`;
@@ -744,6 +812,134 @@ function renderLobby(state) {
     const host = state.players.find((p) => p.id === state.hostId);
     ui.startHint.textContent = `Only ${host ? host.name : 'the host'} can start the game.`;
   }
+}
+
+function buildQuestionFields(gameType, initial = {}) {
+  const wrap = createEl('div', 'stack-xs');
+  const addInput = (name, placeholder, value = '') => {
+    const inp = createEl('input');
+    inp.type = 'text';
+    inp.name = name;
+    inp.placeholder = placeholder;
+    inp.value = value || '';
+    inp.required = true;
+    wrap.appendChild(inp);
+    return inp;
+  };
+
+  if (gameType === 'mostlikely') {
+    addInput('prompt', 'e.g. Who is most likely to sleep through 5 alarms?', initial.prompt);
+  } else if (gameType === 'majority') {
+    addInput('prompt', 'Question prompt (e.g. Best weekend snack?)', initial.prompt);
+    addInput('choiceA', 'Choice A', initial.choiceA);
+    addInput('choiceB', 'Choice B', initial.choiceB);
+  } else if (gameType === 'mindmeld') {
+    addInput('prompt', 'Category prompt (e.g. Name a street food)', initial.prompt);
+  } else if (gameType === 'bluff') {
+    addInput('prompt', 'Trivia with ___ blank (e.g. Honey never ___.)', initial.prompt);
+    addInput('answer', 'Real answer', initial.answer);
+    const cat = addInput('category', 'Category (optional)', initial.category || 'Custom');
+    cat.required = false;
+  } else if (gameType === 'factfiction') {
+    addInput('statement', 'Statement (e.g. Bananas are berries.)', initial.statement);
+    const sel = createEl('select', 'select-input');
+    sel.name = 'answer';
+    const oTrue = createEl('option', '', 'True (Fact)');
+    oTrue.value = 'true';
+    const oFalse = createEl('option', '', 'False (Fiction)');
+    oFalse.value = 'false';
+    if (initial.answer === false) oFalse.selected = true;
+    sel.append(oTrue, oFalse);
+    wrap.appendChild(sel);
+    const note = addInput('note', 'Short explanation (optional)', initial.note || '');
+    note.required = false;
+  } else if (gameType === 'oddword') {
+    addInput('normal', 'Main word (e.g. Coffee)', initial.normal);
+    addInput('odd', 'Odd word (e.g. Tea)', initial.odd);
+    const hint = addInput('hint', 'Category hint (optional)', initial.hint || 'Custom');
+    hint.required = false;
+  } else if (gameType === 'wavelength') {
+    addInput('left', 'Left end (0) e.g. Ice Cold', initial.left);
+    addInput('right', 'Right end (100) e.g. Lava Hot', initial.right);
+  }
+  return wrap;
+}
+
+function readQuestionFields(container, gameType) {
+  const val = (name) => container.querySelector(`[name="${name}"]`)?.value ?? '';
+  if (gameType === 'mostlikely' || gameType === 'mindmeld') return { prompt: val('prompt') };
+  if (gameType === 'majority') {
+    return { prompt: val('prompt'), choiceA: val('choiceA'), choiceB: val('choiceB') };
+  }
+  if (gameType === 'bluff') {
+    return { prompt: val('prompt'), answer: val('answer'), category: val('category') };
+  }
+  if (gameType === 'factfiction') {
+    return { statement: val('statement'), answer: val('answer') === 'true', note: val('note') };
+  }
+  if (gameType === 'oddword') {
+    return { normal: val('normal'), odd: val('odd'), hint: val('hint') };
+  }
+  if (gameType === 'wavelength') {
+    return { left: val('left'), right: val('right') };
+  }
+  return {};
+}
+
+function renderCustomQuestionsLobby(state) {
+  if (!state.gameMeta?.supportsCustomQuestions) {
+    ui.customQuestionsBox.classList.add('hidden');
+    renderedCustomFormGame = '';
+    return;
+  }
+  ui.customQuestionsBox.classList.remove('hidden');
+
+  const itemsForGame = (state.customQuestions || []).filter((q) => q.gameType === state.gameType);
+  ui.customQuestionCount.textContent = String(itemsForGame.length);
+
+  const srcMeta = (state.questionSources || []).find((s) => s.id === state.gameOptions?.questionSource);
+  ui.questionSourceBadge.textContent = srcMeta ? srcMeta.label : 'Mixed';
+
+  const allowCustom = Boolean(state.gameOptions?.allowCustomQuestions);
+  if (state.you.isHost) {
+    ui.customHostControls.classList.remove('hidden');
+    ui.customGuestStatus.classList.add('hidden');
+    ui.allowCustomCheckbox.checked = allowCustom;
+    ui.questionSourceSelect.replaceChildren(
+      ...(state.questionSources || []).map((s) => {
+        const opt = createEl('option', '', s.label);
+        opt.value = s.id;
+        if (s.id === (state.gameOptions?.questionSource || 'mixed')) opt.selected = true;
+        return opt;
+      }),
+    );
+  } else {
+    ui.customHostControls.classList.add('hidden');
+    ui.customGuestStatus.classList.remove('hidden');
+    ui.customGuestStatus.textContent = allowCustom
+      ? 'Host enabled anonymous questions — add yours below without your name shown!'
+      : 'Only the host can add custom questions right now.';
+  }
+
+  const canSubmit = state.you.isHost || allowCustom;
+  if (canSubmit) {
+    ui.customQuestionForm.classList.remove('hidden');
+    if (renderedCustomFormGame !== state.gameType) {
+      renderedCustomFormGame = state.gameType;
+      ui.customQuestionFields.replaceChildren(buildQuestionFields(state.gameType));
+    }
+  } else {
+    ui.customQuestionForm.classList.add('hidden');
+    renderedCustomFormGame = '';
+  }
+
+  ui.customQuestionsList.replaceChildren(
+    ...(itemsForGame.length > 0
+      ? itemsForGame.map((q, idx) =>
+          createEl('li', 'chip chip-done', `#${idx + 1} · ${q.preview}`),
+        )
+      : [createEl('li', 'muted small', 'No anonymous room questions added yet for this game.')]),
+  );
 }
 
 function renderMajorityVoting(state) {
@@ -2042,9 +2238,10 @@ async function handleCopyInvite() {
   }, 2000);
 }
 
-async function handleLeaveRoom() {
+async function executeLeaveOrClose(endpoint) {
   if (!session) return;
   const activeSession = session;
+  ui.hostLeaveModal.classList.add('hidden');
   disconnectStreams();
   saveSession(null);
   roomState = null;
@@ -2052,13 +2249,37 @@ async function handleLeaveRoom() {
   syncUrlRoomParam(null);
   render();
   try {
-    await apiRequest(`/api/rooms/${encodeURIComponent(activeSession.roomCode)}/leave`, 'POST', {
+    await apiRequest(`/api/rooms/${encodeURIComponent(activeSession.roomCode)}/${endpoint}`, 'POST', {
       playerId: activeSession.playerId,
       playerToken: activeSession.playerToken,
     });
   } catch {
-    // Ignore errors when leaving.
+    // Ignore errors when leaving or closing.
   }
+}
+
+async function handleLeaveRoom() {
+  if (!session) return;
+  if (roomState?.you?.isHost) {
+    const othersCount = Math.max(0, (roomState.players?.length || 1) - 1);
+    const preserved = Boolean(roomState.preserveRoom);
+    if (othersCount > 0) {
+      ui.hostLeaveDesc.textContent =
+        'You are the host. Delete this room for everyone now, or leave and pass host to another player?';
+      ui.modalKeepRoomBtn.textContent = 'Leave & Pass Host';
+    } else if (preserved) {
+      ui.hostLeaveDesc.textContent =
+        'Preserve Room is checked. Delete this room now, or leave and keep it preserved?';
+      ui.modalKeepRoomBtn.textContent = 'Leave & Preserve Room';
+    } else {
+      ui.hostLeaveDesc.textContent =
+        'You are the last player. Delete this room now, or keep it open (auto-deletes 24 hours after everyone leaves)?';
+      ui.modalKeepRoomBtn.textContent = 'Leave (Auto-delete in 24h)';
+    }
+    ui.hostLeaveModal.classList.remove('hidden');
+    return;
+  }
+  await executeLeaveOrClose('leave');
 }
 
 function bindEvents() {
@@ -2082,6 +2303,19 @@ function bindEvents() {
   ui.copyInviteBtn.addEventListener('click', handleCopyInvite);
   ui.stopGameBtn.addEventListener('click', () => performRoomAction('stop'));
   ui.leaveRoomBtn.addEventListener('click', handleLeaveRoom);
+  ui.modalDeleteRoomBtn.addEventListener('click', () => executeLeaveOrClose('close'));
+  ui.modalKeepRoomBtn.addEventListener('click', () => executeLeaveOrClose('leave'));
+  ui.modalCancelLeaveBtn.addEventListener('click', () => {
+    ui.hostLeaveModal.classList.add('hidden');
+  });
+
+  ui.preserveRoomCheckbox.addEventListener('change', () => {
+    if (roomState?.you?.isHost) {
+      performRoomAction('config', {
+        gameOptions: { preserveRoom: ui.preserveRoomCheckbox.checked },
+      });
+    }
+  });
 
   ui.roundsSelect.addEventListener('change', () => {
     if (roomState?.you?.isHost) {
@@ -2098,6 +2332,46 @@ function bindEvents() {
       });
     }
   });
+
+  ui.allowCustomCheckbox.addEventListener('change', () => {
+    if (roomState?.you?.isHost) {
+      performRoomAction('config', {
+        gameOptions: { allowCustomQuestions: ui.allowCustomCheckbox.checked },
+      });
+    }
+  });
+
+  ui.questionSourceSelect.addEventListener('change', () => {
+    if (roomState?.you?.isHost) {
+      performRoomAction('config', {
+        gameOptions: { questionSource: ui.questionSourceSelect.value },
+      });
+    }
+  });
+
+  ui.customQuestionForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!roomState || !session) return;
+    const data = readQuestionFields(ui.customQuestionFields, roomState.gameType);
+    ui.submitCustomQuestionBtn.disabled = true;
+    try {
+      await performRoomAction('questions', { gameType: roomState.gameType, data });
+      ui.customQuestionFields.replaceChildren(buildQuestionFields(roomState.gameType));
+      showToast('Anonymous question added and saved!');
+    } finally {
+      ui.submitCustomQuestionBtn.disabled = false;
+    }
+  });
+
+  ui.secretAdminTrigger.addEventListener('click', openAdminModal);
+  ui.brandMarkBtn.addEventListener('dblclick', openAdminModal);
+  ui.adminCloseBtn.addEventListener('click', () => {
+    ui.adminModal.classList.add('hidden');
+  });
+  ui.adminLoginForm.addEventListener('submit', handleAdminLogin);
+  ui.adminLogoutBtn.addEventListener('click', handleAdminLogout);
+  ui.adminFilterSelect.addEventListener('change', loadAdminQuestions);
+  ui.adminRefreshBtn.addEventListener('click', loadAdminQuestions);
 
   ui.readyToggleBtn.addEventListener('click', () => {
     if (!roomState) return;
@@ -2189,6 +2463,242 @@ async function init() {
   }
 
   render();
+  if (urlParams.get('admin') === '1') {
+    openAdminModal();
+  }
+}
+
+/* ---------------- HIDDEN ADMIN PANEL ---------------- */
+
+function showAdminError(msg) {
+  if (!msg) {
+    ui.adminError.classList.add('hidden');
+    ui.adminError.textContent = '';
+    return;
+  }
+  ui.adminError.textContent = msg;
+  ui.adminError.classList.remove('hidden');
+}
+
+async function adminRequest(url, method = 'GET', body = null) {
+  const opts = {
+    method,
+    headers: { Accept: 'application/json' },
+  };
+  if (adminToken) opts.headers.Authorization = `Bearer ${adminToken}`;
+  if (body !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(url, opts);
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const err = new Error(data?.error?.message || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.code = data?.error?.code;
+    throw err;
+  }
+  return data;
+}
+
+function formatQuestionSummary(q) {
+  const d = q.data || {};
+  if (q.gameType === 'mostlikely' || q.gameType === 'mindmeld') return d.prompt || '';
+  if (q.gameType === 'majority') return `${d.prompt} (A: ${d.choiceA} / B: ${d.choiceB})`;
+  if (q.gameType === 'bluff') return `${d.prompt} [Answer: ${d.answer}]`;
+  if (q.gameType === 'factfiction') return `${d.statement} (${d.answer ? 'True' : 'False'})`;
+  if (q.gameType === 'oddword') return `${d.normal} vs ${d.odd} (${d.hint || 'Custom'})`;
+  if (q.gameType === 'wavelength') return `${d.left} ↔ ${d.right}`;
+  return JSON.stringify(d);
+}
+
+function populateAdminFilter() {
+  const current = ui.adminFilterSelect.value || 'all';
+  const options = [
+    { id: 'all', label: 'All Games' },
+    { id: 'mostlikely', label: 'Most Likely To' },
+    { id: 'majority', label: 'Majority Match' },
+    { id: 'mindmeld', label: 'Mind Meld' },
+    { id: 'bluff', label: 'Bluff Check' },
+    { id: 'factfiction', label: 'Fact or Fiction' },
+    { id: 'oddword', label: 'Odd Word Out' },
+    { id: 'wavelength', label: 'Wavelength Dial' },
+  ];
+  ui.adminFilterSelect.replaceChildren(
+    ...options.map((o) => {
+      const elOpt = createEl('option', '', o.label);
+      elOpt.value = o.id;
+      if (o.id === current) elOpt.selected = true;
+      return elOpt;
+    }),
+  );
+}
+
+async function openAdminModal() {
+  showAdminError('');
+  populateAdminFilter();
+  ui.adminModal.classList.remove('hidden');
+  try {
+    const s = await adminRequest('/api/admin/session');
+    if (s.authenticated) {
+      ui.adminLoginForm.classList.add('hidden');
+      ui.adminPanelView.classList.remove('hidden');
+      ui.adminUserLabel.textContent = `Signed in as ${s.username}`;
+      await loadAdminQuestions();
+    } else {
+      ui.adminLoginForm.classList.remove('hidden');
+      ui.adminPanelView.classList.add('hidden');
+    }
+  } catch (err) {
+    showAdminError(err.message);
+  }
+}
+
+async function handleAdminLogin(e) {
+  e.preventDefault();
+  showAdminError('');
+  ui.adminLoginBtn.disabled = true;
+  try {
+    const data = await adminRequest('/api/admin/login', 'POST', {
+      username: ui.adminUsername.value.trim(),
+      password: ui.adminPassword.value,
+    });
+    adminToken = data.token || '';
+    ui.adminPassword.value = '';
+    ui.adminLoginForm.classList.add('hidden');
+    ui.adminPanelView.classList.remove('hidden');
+    ui.adminUserLabel.textContent = `Signed in as ${data.username}`;
+    await loadAdminQuestions();
+  } catch (err) {
+    showAdminError(err.message);
+  } finally {
+    ui.adminLoginBtn.disabled = false;
+  }
+}
+
+async function handleAdminLogout() {
+  adminToken = '';
+  adminEditingId = null;
+  try {
+    await adminRequest('/api/admin/logout', 'POST');
+  } catch {
+    // Ignore.
+  }
+  ui.adminPanelView.classList.add('hidden');
+  ui.adminLoginForm.classList.remove('hidden');
+}
+
+async function loadAdminQuestions() {
+  showAdminError('');
+  try {
+    const filter = ui.adminFilterSelect.value || 'all';
+    const data = await adminRequest(`/api/admin/questions?gameType=${encodeURIComponent(filter)}`);
+    renderAdminQuestions(data.questions || []);
+  } catch (err) {
+    if (err.status === 401) {
+      ui.adminPanelView.classList.add('hidden');
+      ui.adminLoginForm.classList.remove('hidden');
+    }
+    showAdminError(err.message);
+  }
+}
+
+function renderAdminQuestions(questions) {
+  if (questions.length === 0) {
+    ui.adminQuestionsList.replaceChildren(
+      createEl('li', 'muted small', 'No stored custom questions match this filter.'),
+    );
+    return;
+  }
+
+  ui.adminQuestionsList.replaceChildren(
+    ...questions.map((q) => {
+      const li = createEl('li', 'admin-q-card');
+      const head = createEl('div', 'section-row');
+      const badges = createEl('div', 'player-identity');
+      badges.appendChild(createEl('span', 'badge badge-you', q.gameType));
+      if (q.roomCode) badges.appendChild(createEl('span', 'badge badge-wait', `Room ${q.roomCode}`));
+      badges.appendChild(
+        createEl('span', `badge ${q.enabled ? 'badge-ready' : 'badge-dead'}`, q.enabled ? 'Active' : 'Disabled'),
+      );
+      head.appendChild(badges);
+      li.appendChild(head);
+
+      if (adminEditingId === q.id) {
+        const form = createEl('form', 'stack-xs');
+        const fields = buildQuestionFields(q.gameType, q.data);
+        form.appendChild(fields);
+        const actions = createEl('div', 'admin-q-actions');
+        const saveBtn = createEl('button', 'btn btn-primary btn-xs', 'Save');
+        saveBtn.type = 'submit';
+        const cancelBtn = createEl('button', 'btn btn-outline btn-xs', 'Cancel');
+        cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', () => {
+          adminEditingId = null;
+          loadAdminQuestions();
+        });
+        actions.append(saveBtn, cancelBtn);
+        form.appendChild(actions);
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          try {
+            const updatedData = readQuestionFields(fields, q.gameType);
+            await adminRequest(`/api/admin/questions/${encodeURIComponent(q.id)}`, 'PATCH', {
+              data: updatedData,
+            });
+            adminEditingId = null;
+            await loadAdminQuestions();
+          } catch (err) {
+            showAdminError(err.message);
+          }
+        });
+        li.appendChild(form);
+      } else {
+        li.appendChild(createEl('p', 'small', formatQuestionSummary(q)));
+        const actions = createEl('div', 'admin-q-actions');
+
+        const editBtn = createEl('button', 'btn btn-outline btn-xs', 'Edit');
+        editBtn.type = 'button';
+        editBtn.addEventListener('click', () => {
+          adminEditingId = q.id;
+          renderAdminQuestions(questions);
+        });
+
+        const toggleBtn = createEl('button', 'btn btn-host-ghost btn-xs', q.enabled ? 'Disable' : 'Enable');
+        toggleBtn.type = 'button';
+        toggleBtn.addEventListener('click', async () => {
+          try {
+            await adminRequest(`/api/admin/questions/${encodeURIComponent(q.id)}`, 'PATCH', {
+              enabled: !q.enabled,
+            });
+            await loadAdminQuestions();
+          } catch (err) {
+            showAdminError(err.message);
+          }
+        });
+
+        const delBtn = createEl('button', 'btn btn-danger-ghost btn-xs', 'Remove');
+        delBtn.type = 'button';
+        delBtn.addEventListener('click', async () => {
+          try {
+            await adminRequest(`/api/admin/questions/${encodeURIComponent(q.id)}`, 'DELETE');
+            await loadAdminQuestions();
+          } catch (err) {
+            showAdminError(err.message);
+          }
+        });
+
+        actions.append(editBtn, toggleBtn, delBtn);
+        li.appendChild(actions);
+      }
+      return li;
+    }),
+  );
 }
 
 init();

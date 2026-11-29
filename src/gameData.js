@@ -1,5 +1,12 @@
 export const ROUND_OPTIONS = [3, 5, 7];
 
+export const QUESTION_SOURCES = [
+  { id: 'mixed', label: 'Mixed (Custom + Built-in)' },
+  { id: 'room_only', label: 'This Room Only (Custom)' },
+  { id: 'custom', label: 'All Saved Custom Only' },
+  { id: 'builtin', label: 'Built-in Only' },
+];
+
 export const GAME_CATALOG = {
   majority: {
     id: 'majority',
@@ -7,6 +14,7 @@ export const GAME_CATALOG = {
     tagline: 'Guess what most friends pick',
     minPlayers: 2,
     supportsRounds: true,
+    supportsCustomQuestions: true,
     summary: 'Vote privately for the answer you think the majority in the room will choose.',
   },
   oddword: {
@@ -15,6 +23,7 @@ export const GAME_CATALOG = {
     tagline: 'Spot who got the odd word',
     minPlayers: 3,
     supportsRounds: true,
+    supportsCustomQuestions: true,
     summary: 'Everyone gets a secret word — one player gets a slightly different one. Share clues in chat and vote out the odd one!',
   },
   mafia: {
@@ -23,6 +32,7 @@ export const GAME_CATALOG = {
     tagline: 'Hidden roles & social deduction',
     minPlayers: 4,
     supportsRounds: false,
+    supportsCustomQuestions: false,
     summary: '4+ players. Secret Mafia, Detective, and Villagers. Survive the night, debate in chat, and vote out the Mafia.',
   },
   movie: {
@@ -31,6 +41,7 @@ export const GAME_CATALOG = {
     tagline: 'Guess movies by selected vibe',
     minPlayers: 2,
     supportsRounds: true,
+    supportsCustomQuestions: false,
     summary: 'Pick a movie vibe in the lobby. Guess the suggested film from emoji & plot clues across 4 options.',
   },
   mostlikely: {
@@ -39,6 +50,7 @@ export const GAME_CATALOG = {
     tagline: 'Superlative group voting',
     minPlayers: 2,
     supportsRounds: true,
+    supportsCustomQuestions: true,
     summary: 'Vote which player fits the prompt best. Matching the majority scores +1!',
   },
   wavelength: {
@@ -47,6 +59,7 @@ export const GAME_CATALOG = {
     tagline: 'Psychic spectrum guessing',
     minPlayers: 2,
     supportsRounds: true,
+    supportsCustomQuestions: true,
     summary: 'One Psychic gives a clue for a hidden 0–100 target while everyone else dials in their guess.',
   },
   bluff: {
@@ -55,6 +68,7 @@ export const GAME_CATALOG = {
     tagline: 'Write fake answers & fool friends',
     minPlayers: 2,
     supportsRounds: true,
+    supportsCustomQuestions: true,
     summary: 'Fibbage-style! Write a believable fake answer to a weird trivia blank, then spot the real truth.',
   },
   mindmeld: {
@@ -63,6 +77,7 @@ export const GAME_CATALOG = {
     tagline: 'Match answers with the room',
     minPlayers: 2,
     supportsRounds: true,
+    supportsCustomQuestions: true,
     summary: 'Everyone secretly types an answer to a category prompt. Match words with another player to score!',
   },
   factfiction: {
@@ -71,6 +86,7 @@ export const GAME_CATALOG = {
     tagline: 'Rapid True or False trivia',
     minPlayers: 2,
     supportsRounds: true,
+    supportsCustomQuestions: true,
     summary: 'Guess whether surprising statements are True or False. Fast correct answers earn a bonus point!',
   },
 };

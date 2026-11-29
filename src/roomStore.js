@@ -1,11 +1,22 @@
 import { MongoClient } from 'mongodb';
 
+export const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+
+function computeExpiresAt(room, activeTtlMs, emptyTtlMs) {
+  if (room.preserveRoom) return null;
+  const base = room.emptySince || room.updatedAt || Date.now();
+  const ttl = room.emptySince ? emptyTtlMs : activeTtlMs;
+  return new Date(base + ttl);
+}
+
 /**
  * In-memory room store (used when MONGODB_URI is not configured).
  */
 export class MemoryRoomStore {
-  constructor() {
+  constructor(options = {}) {
     this.kind = 'memory';
+    this.ttlMs = options.ttlMs || DEFAULT_TTL_MS;
+    this.emptyTtlMs = options.emptyTtlMs || DEFAULT_TTL_MS;
     /** @type {Map<string, object>} */
     this.map = new Map();
   }
@@ -41,9 +52,12 @@ export class MemoryRoomStore {
     return this.map.size;
   }
 
-  async cleanupExpired(cutoffMs) {
+  async cleanupExpired(nowMs = Date.now(), activeTtlMs = this.ttlMs, emptyTtlMs = this.emptyTtlMs) {
     for (const [code, room] of this.map.entries()) {
-      if (room.updatedAt < cutoffMs) {
+      if (room.preserveRoom) continue;
+      if (room.emptySince && nowMs - room.emptySince >= emptyTtlMs) {
+        this.map.delete(code);
+      } else if (!room.emptySince && nowMs - room.updatedAt >= activeTtlMs) {
         this.map.delete(code);
       }
     }
@@ -61,16 +75,16 @@ let sharedClientPromise = null;
  */
 export class MongoRoomStore {
   /**
-   * @param {{ uri: string, dbName?: string, collectionName?: string, ttlMs?: number, client?: any }} options
+   * @param {{ uri: string, dbName?: string, collectionName?: string, ttlMs?: number, emptyTtlMs?: number, client?: any }} options
    */
   constructor(options) {
     this.kind = 'mongodb';
     this.uri = options.uri;
     this.dbName = options.dbName || process.env.MONGODB_DB || 'gamecore';
     this.collectionName = options.collectionName || 'rooms';
-    this.ttlMs = options.ttlMs || 2 * 60 * 60 * 1000;
+    this.ttlMs = options.ttlMs || DEFAULT_TTL_MS;
+    this.emptyTtlMs = options.emptyTtlMs || DEFAULT_TTL_MS;
     this.injectedClient = options.client || null;
-    this.ownsClient = false;
     this._indexEnsured = false;
     this._collectionPromise = null;
   }
@@ -121,6 +135,13 @@ export class MongoRoomStore {
     return room;
   }
 
+  _buildDoc(room) {
+    const expiresAt = computeExpiresAt(room, this.ttlMs, this.emptyTtlMs);
+    const doc = { _id: room.code, ...room };
+    if (expiresAt) doc.expiresAt = expiresAt;
+    return doc;
+  }
+
   async get(code) {
     const col = await this._getCollection();
     const doc = await col.findOne({ _id: code });
@@ -130,11 +151,7 @@ export class MongoRoomStore {
   async insert(room) {
     const col = await this._getCollection();
     try {
-      await col.insertOne({
-        _id: room.code,
-        ...room,
-        expiresAt: new Date((room.updatedAt || Date.now()) + this.ttlMs),
-      });
+      await col.insertOne(this._buildDoc(room));
       return true;
     } catch (err) {
       if (err?.code === 11000) return false;
@@ -148,11 +165,7 @@ export class MongoRoomStore {
       typeof expectedVersion === 'number'
         ? { _id: room.code, version: expectedVersion }
         : { _id: room.code };
-    const result = await col.replaceOne(filter, {
-      _id: room.code,
-      ...room,
-      expiresAt: new Date((room.updatedAt || Date.now()) + this.ttlMs),
-    });
+    const result = await col.replaceOne(filter, this._buildDoc(room));
     return result.matchedCount > 0;
   }
 
@@ -166,9 +179,12 @@ export class MongoRoomStore {
     return col.countDocuments({});
   }
 
-  async cleanupExpired(cutoffMs) {
+  async cleanupExpired(nowMs = Date.now()) {
     const col = await this._getCollection();
-    await col.deleteMany({ updatedAt: { $lt: cutoffMs } });
+    await col.deleteMany({
+      preserveRoom: { $ne: true },
+      expiresAt: { $lte: new Date(nowMs) },
+    });
   }
 
   async close() {
@@ -192,8 +208,12 @@ export function createRoomStore(options = {}) {
       uri,
       dbName: options.dbName ?? process.env.MONGODB_DB,
       ttlMs: options.ttlMs,
+      emptyTtlMs: options.emptyTtlMs,
       client: options.mongoClient,
     });
   }
-  return new MemoryRoomStore();
+  return new MemoryRoomStore({
+    ttlMs: options.ttlMs,
+    emptyTtlMs: options.emptyTtlMs,
+  });
 }
