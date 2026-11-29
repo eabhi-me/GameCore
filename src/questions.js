@@ -89,6 +89,96 @@ export const QUESTIONS = [
     prompt: 'Road trip audio pick:',
     choices: { A: 'Sing-along playlist', B: 'True-story podcast' },
   },
+  {
+    id: 'cereal-milk',
+    prompt: 'Cereal bowl order — what does the majority actually do?',
+    choices: { A: 'Cereal first, then milk', B: 'Milk first, then cereal' },
+  },
+  {
+    id: 'dark-light-mode',
+    prompt: 'Screen theme of choice for this room:',
+    choices: { A: 'Dark mode everywhere', B: 'Light mode in daylight' },
+  },
+  {
+    id: 'shower-time',
+    prompt: 'When does most of this group shower?',
+    choices: { A: 'Morning wake-up', B: 'Night before bed' },
+  },
+  {
+    id: 'soup-cereal',
+    prompt: 'Hot debate: is cereal technically a cold soup?',
+    choices: { A: 'No, never', B: 'Yes, technically' },
+  },
+  {
+    id: 'alarm-style',
+    prompt: 'Morning alarm strategy:',
+    choices: { A: 'One alarm, straight out of bed', B: 'Five alarms, 5 minutes apart' },
+  },
+  {
+    id: 'pasta-rice',
+    prompt: 'If you could only keep one staple forever:',
+    choices: { A: 'Pasta', B: 'Rice' },
+  },
+  {
+    id: 'party-style',
+    prompt: 'Better Saturday night:',
+    choices: { A: 'Small game night at home', B: 'Big noisy party out' },
+  },
+  {
+    id: 'spoilers',
+    prompt: 'How do most friends feel about spoilers for old movies?',
+    choices: { A: 'Fair game after a year', B: 'Still ask first!' },
+  },
+  {
+    id: 'snacks-movie',
+    prompt: 'Top cinema snack:',
+    choices: { A: 'Buttered popcorn', B: 'Nachos or candy' },
+  },
+  {
+    id: 'time-travel',
+    prompt: 'One-way time machine ticket:',
+    choices: { A: '100 years into the past', B: '100 years into the future' },
+  },
+  {
+    id: 'invisible-fly',
+    prompt: 'Classic superpower vote:',
+    choices: { A: 'Flight', B: 'Invisibility' },
+  },
+  {
+    id: 'spicy-mild',
+    prompt: 'Ordering at a new restaurant:',
+    choices: { A: 'Bring the spice', B: 'Keep it mild' },
+  },
+  {
+    id: 'notifications',
+    prompt: 'Home screen badge style:',
+    choices: { A: 'Zero unread badges', B: '999+ unread and unbothered' },
+  },
+  {
+    id: 'rainy-day',
+    prompt: 'Perfect rainy Sunday activity:',
+    choices: { A: 'Movie marathon & blankets', B: 'Cooking or baking something big' },
+  },
+  {
+    id: 'gift-style',
+    prompt: 'Better gift to receive:',
+    choices: { A: 'Thoughtful surprise', B: 'Exact item from my wishlist' },
+  },
+  {
+    id: 'hotel-camping',
+    prompt: 'Free 3-day trip:',
+    choices: { A: 'Boutique hotel in a city', B: 'Stargazing tent in nature' },
+  },
+  {
+    id: 'keyboard-sound',
+    prompt: 'Typing experience:',
+    choices: { A: 'Clicky mechanical keys', B: 'Whisper-quiet laptop keys' },
+  },
+  {
+    id: 'dessert-first',
+    prompt: 'Leftover cake in the fridge:',
+    choices: { A: 'Fair breakfast food', B: 'Wait until after dinner' },
+  },
 ];
 
 /**

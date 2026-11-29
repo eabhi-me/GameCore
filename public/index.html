@@ -38,11 +38,11 @@
       <!-- LANDING SCREEN -->
       <main id="landing-view" class="card stack-lg">
         <div class="hero-copy">
-          <span class="pill pill-accent">6 Party Games · Instant Room Sync</span>
+          <span class="pill pill-accent">9 Party Games · Instant Room Sync</span>
           <h2>Play quick social games with friends</h2>
           <p class="muted">
             Create a room, share the invite link, pick from Majority Match, Odd Word Out, Mafia,
-            Movie Match, Most Likely To, or Wavelength Dial, and play right on your phones.
+            Movie Match, Most Likely To, Wavelength Dial, Bluff Check, Mind Meld, or Fact or Fiction.
           </p>
         </div>
 
@@ -101,7 +101,12 @@
         <section class="card phase-card" aria-live="polite">
           <div class="phase-header">
             <span id="phase-badge" class="pill pill-phase">Lobby</span>
-            <button id="leave-room-btn" type="button" class="btn btn-ghost btn-sm">Leave</button>
+            <div class="phase-actions">
+              <button id="stop-game-btn" type="button" class="btn btn-danger-ghost btn-sm hidden">
+                End Game
+              </button>
+              <button id="leave-room-btn" type="button" class="btn btn-ghost btn-sm">Leave</button>
+            </div>
           </div>
           <p id="next-action-text" class="next-action">Next: Toggle Ready when you're set.</p>
         </section>
@@ -132,6 +137,11 @@
             </div>
             <div id="game-catalog-grid" class="game-grid"></div>
             <p id="selected-game-summary" class="muted small"></p>
+
+            <div id="round-options-box" class="subcard stack-xs hidden">
+              <label for="rounds-select" class="label-sm">Rounds</label>
+              <select id="rounds-select" class="select-input"></select>
+            </div>
 
             <div id="movie-vibe-box" class="subcard stack-xs hidden">
               <label for="movie-vibe-select" class="label-sm">Movie Vibe Option</label>

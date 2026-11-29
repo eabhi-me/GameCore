@@ -1,11 +1,15 @@
 import crypto from 'node:crypto';
 import { pickQuestions } from './questions.js';
 import {
+  BLUFF_PROMPTS,
   GAME_CATALOG,
+  MIND_MELD_PROMPTS,
   MOVIES,
   MOVIE_VIBES,
   MOST_LIKELY_PROMPTS,
+  ROUND_OPTIONS,
   SPECTRUMS,
+  TRIVIA_TF,
   WORD_PAIRS,
   pickFromPool,
   shuffleList,
@@ -123,6 +127,9 @@ export class GameEngine {
     if (!playerId || !playerToken) {
       throw new GameError('INVALID_SESSION', 'Your session expired. Rejoin the room.', 401);
     }
+    if (Array.isArray(room.kickedIds) && room.kickedIds.includes(playerId)) {
+      throw new GameError('KICKED', 'You were removed from the room by the host.', 403);
+    }
     const player = room.players.find((p) => p.id === playerId && p.token === playerToken);
     if (!player) {
       throw new GameError('INVALID_SESSION', 'Player session not found in this room.', 401);
@@ -187,6 +194,24 @@ export class GameEngine {
       this._applyRevealWavelengthRound(room);
       return true;
     }
+    if (room.gameType === 'bluff') {
+      if (room.phase === 'bluffing') {
+        this._applyStartBluffVoting(room);
+        return true;
+      }
+      if (room.phase === 'voting') {
+        this._applyRevealBluffRound(room);
+        return true;
+      }
+    }
+    if (room.gameType === 'mindmeld' && room.phase === 'voting') {
+      this._applyRevealMindMeldRound(room);
+      return true;
+    }
+    if (room.gameType === 'factfiction' && room.phase === 'voting') {
+      this._applyRevealFactFictionRound(room);
+      return true;
+    }
     if (room.gameType === 'mafia') {
       if (room.phase === 'night') {
         this._applyResolveMafiaNight(room);
@@ -248,11 +273,13 @@ export class GameEngine {
         code,
         hostId: host.id,
         gameType: 'majority',
-        gameOptions: { movieVibe: 'all' },
+        gameOptions: { movieVibe: 'all', rounds: TOTAL_ROUNDS },
         phase: 'lobby',
         round: 0,
         totalRounds: TOTAL_ROUNDS,
+        stoppedEarly: false,
         players: [host],
+        kickedIds: [],
         chat: [],
         questions: [],
         recentQuestionIds: [],
@@ -331,13 +358,21 @@ export class GameEngine {
       if (r.phase !== 'lobby') {
         throw new GameError('WRONG_PHASE', 'Game selection can only be changed in the lobby.', 409);
       }
-      if (!GAME_CATALOG[gameType]) {
-        throw new GameError('INVALID_GAME', 'Selected game is not supported.', 400);
+      if (gameType !== undefined && gameType !== null) {
+        if (!GAME_CATALOG[gameType]) {
+          throw new GameError('INVALID_GAME', 'Selected game is not supported.', 400);
+        }
+        r.gameType = gameType;
       }
-      r.gameType = gameType;
       if (gameOptions && typeof gameOptions.movieVibe === 'string') {
         if (MOVIE_VIBES.some((v) => v.id === gameOptions.movieVibe)) {
           r.gameOptions.movieVibe = gameOptions.movieVibe;
+        }
+      }
+      if (gameOptions && gameOptions.rounds !== undefined) {
+        const numRounds = Number(gameOptions.rounds);
+        if (ROUND_OPTIONS.includes(numRounds)) {
+          r.gameOptions.rounds = numRounds;
         }
       }
       this._touch(r);
@@ -414,17 +449,21 @@ export class GameEngine {
       r.chat = [];
       r.votes = {};
       r.roundResult = null;
+      r.stoppedEarly = false;
       const recentSet = new Set(r.recentQuestionIds || []);
+      const roundCount = ROUND_OPTIONS.includes(Number(r.gameOptions?.rounds))
+        ? Number(r.gameOptions.rounds)
+        : TOTAL_ROUNDS;
 
       if (r.gameType === 'majority') {
-        const chosen = pickQuestions(TOTAL_ROUNDS, recentSet);
+        const chosen = pickQuestions(roundCount, recentSet);
         for (const q of chosen) recentSet.add(q.id);
-        if (recentSet.size >= 15) {
+        if (recentSet.size >= 24) {
           recentSet.clear();
           for (const q of chosen) recentSet.add(q.id);
         }
         r.recentQuestionIds = [...recentSet];
-        r.totalRounds = TOTAL_ROUNDS;
+        r.totalRounds = chosen.length;
         r.questions = chosen;
         r.game = null;
         this._applyStartMajorityRound(r, 1);
@@ -432,10 +471,10 @@ export class GameEngine {
       }
 
       if (r.gameType === 'oddword') {
-        const pairs = pickFromPool(WORD_PAIRS, TOTAL_ROUNDS, recentSet);
+        const pairs = pickFromPool(WORD_PAIRS, roundCount, recentSet);
         for (const p of pairs) recentSet.add(p.id);
         r.recentQuestionIds = [...recentSet];
-        r.totalRounds = TOTAL_ROUNDS;
+        r.totalRounds = pairs.length;
         r.game = { pairs };
         this._applyStartOddWordRound(r, 1);
         return;
@@ -449,7 +488,7 @@ export class GameEngine {
       if (r.gameType === 'movie') {
         const vibe = r.gameOptions.movieVibe || 'all';
         const matching = vibe === 'all' ? MOVIES : MOVIES.filter((m) => m.vibe === vibe);
-        const picked = pickFromPool(matching, TOTAL_ROUNDS, recentSet);
+        const picked = pickFromPool(matching, roundCount, recentSet);
         for (const m of picked) recentSet.add(m.id);
         r.recentQuestionIds = [...recentSet];
         r.totalRounds = picked.length;
@@ -460,25 +499,55 @@ export class GameEngine {
 
       if (r.gameType === 'mostlikely') {
         const promptObjects = MOST_LIKELY_PROMPTS.map((text, idx) => ({ id: `ml-${idx}`, text }));
-        const picked = pickFromPool(promptObjects, TOTAL_ROUNDS, recentSet);
+        const picked = pickFromPool(promptObjects, roundCount, recentSet);
         for (const p of picked) recentSet.add(p.id);
         r.recentQuestionIds = [...recentSet];
-        r.totalRounds = TOTAL_ROUNDS;
+        r.totalRounds = picked.length;
         r.game = { prompts: picked };
         this._applyStartMostLikelyRound(r, 1);
         return;
       }
 
       if (r.gameType === 'wavelength') {
-        const picked = pickFromPool(SPECTRUMS, TOTAL_ROUNDS, recentSet);
+        const picked = pickFromPool(SPECTRUMS, roundCount, recentSet);
         for (const s of picked) recentSet.add(s.id);
         r.recentQuestionIds = [...recentSet];
-        r.totalRounds = TOTAL_ROUNDS;
+        r.totalRounds = picked.length;
         r.game = {
           spectrums: picked,
           psychicOrder: shuffleList(r.players.map((p) => p.id)),
         };
         this._applyStartWavelengthRound(r, 1);
+        return;
+      }
+
+      if (r.gameType === 'bluff') {
+        const picked = pickFromPool(BLUFF_PROMPTS, roundCount, recentSet);
+        for (const b of picked) recentSet.add(b.id);
+        r.recentQuestionIds = [...recentSet];
+        r.totalRounds = picked.length;
+        r.game = { prompts: picked };
+        this._applyStartBluffRound(r, 1);
+        return;
+      }
+
+      if (r.gameType === 'mindmeld') {
+        const picked = pickFromPool(MIND_MELD_PROMPTS, roundCount, recentSet);
+        for (const m of picked) recentSet.add(m.id);
+        r.recentQuestionIds = [...recentSet];
+        r.totalRounds = picked.length;
+        r.game = { prompts: picked };
+        this._applyStartMindMeldRound(r, 1);
+        return;
+      }
+
+      if (r.gameType === 'factfiction') {
+        const picked = pickFromPool(TRIVIA_TF, roundCount, recentSet);
+        for (const t of picked) recentSet.add(t.id);
+        r.recentQuestionIds = [...recentSet];
+        r.totalRounds = picked.length;
+        r.game = { items: picked, guesses: {} };
+        this._applyStartFactFictionRound(r, 1);
         return;
       }
 
@@ -1023,6 +1092,240 @@ export class GameEngine {
     this._touch(room);
   }
 
+  /* ---------------- BLUFF CHECK ---------------- */
+
+  _applyStartBluffRound(room, roundNumber) {
+    const item = room.game.prompts[roundNumber - 1];
+    room.phase = 'bluffing';
+    room.round = roundNumber;
+    room.votes = {};
+    room.roundResult = null;
+    room.game.current = {
+      id: item.id,
+      category: item.category,
+      prompt: item.prompt,
+      answer: item.answer,
+      bluffs: {}, // playerId -> text
+      options: [], // [{ id, text, authorId, isTruth }]
+    };
+    room.roundEndsAt = Date.now() + this.roundDurationMs;
+    this._touch(room);
+  }
+
+  _applyStartBluffVoting(room) {
+    if (room.gameType !== 'bluff' || room.phase !== 'bluffing') return;
+    const cur = room.game.current;
+    const entries = Object.entries(cur.bluffs);
+    if (entries.length === 0) {
+      room.phase = 'reveal';
+      room.roundEndsAt = null;
+      room.roundResult = {
+        round: room.round,
+        category: cur.category,
+        prompt: cur.prompt,
+        answer: cur.answer,
+        options: [{ id: 'truth', text: cur.answer, isTruth: true, authorName: 'Truth', voters: [] }],
+        breakdown: room.players.map((p) => ({
+          playerId: p.id,
+          name: p.name,
+          pickedTruth: false,
+          fooledCount: 0,
+          awarded: 0,
+        })),
+      };
+      this._touch(room);
+      return;
+    }
+
+    const rawOptions = [
+      { id: 'truth', text: cur.answer, authorId: null, isTruth: true },
+      ...entries.map(([pid, text]) => ({
+        id: `bluff-${pid}`,
+        text,
+        authorId: pid,
+        isTruth: false,
+      })),
+    ];
+    cur.options = shuffleList(rawOptions);
+    room.phase = 'voting';
+    room.votes = {};
+    room.roundEndsAt = Date.now() + this.roundDurationMs;
+    this._touch(room);
+  }
+
+  _applyRevealBluffRound(room) {
+    if (room.gameType !== 'bluff' || room.phase !== 'voting') return;
+    const cur = room.game.current;
+    const fooledByAuthor = {};
+    for (const p of room.players) fooledByAuthor[p.id] = 0;
+
+    const optionVoters = {};
+    for (const opt of cur.options) optionVoters[opt.id] = [];
+
+    for (const [voterId, optionId] of Object.entries(room.votes)) {
+      const voter = room.players.find((p) => p.id === voterId);
+      if (optionVoters[optionId]) optionVoters[optionId].push(voter?.name || 'Player');
+      const opt = cur.options.find((o) => o.id === optionId);
+      if (opt && !opt.isTruth && opt.authorId && opt.authorId !== voterId) {
+        fooledByAuthor[opt.authorId] = (fooledByAuthor[opt.authorId] || 0) + 1;
+      }
+    }
+
+    const breakdown = room.players.map((p) => {
+      const pickedTruth = room.votes[p.id] === 'truth';
+      const fooledCount = fooledByAuthor[p.id] || 0;
+      const awarded = (pickedTruth ? 2 : 0) + fooledCount;
+      p.score += awarded;
+      return {
+        playerId: p.id,
+        name: p.name,
+        bluffText: cur.bluffs[p.id] || null,
+        pickedTruth,
+        fooledCount,
+        awarded,
+      };
+    });
+
+    room.phase = 'reveal';
+    room.roundEndsAt = null;
+    room.roundResult = {
+      round: room.round,
+      category: cur.category,
+      prompt: cur.prompt,
+      answer: cur.answer,
+      options: cur.options.map((o) => ({
+        id: o.id,
+        text: o.text,
+        isTruth: o.isTruth,
+        authorName: o.isTruth ? 'Truth' : room.players.find((p) => p.id === o.authorId)?.name || 'Player',
+        voters: optionVoters[o.id] || [],
+      })),
+      breakdown,
+    };
+    this._touch(room);
+  }
+
+  /* ---------------- MIND MELD ---------------- */
+
+  _applyStartMindMeldRound(room, roundNumber) {
+    const item = room.game.prompts[roundNumber - 1];
+    room.phase = 'voting';
+    room.round = roundNumber;
+    room.votes = {};
+    room.roundResult = null;
+    room.game.current = { id: item.id, prompt: item.prompt, answers: {} };
+    room.roundEndsAt = Date.now() + this.roundDurationMs;
+    this._touch(room);
+  }
+
+  _normalizeAnswer(raw) {
+    return String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, '')
+      .replace(/\s+/g, ' ');
+  }
+
+  _applyRevealMindMeldRound(room) {
+    if (room.gameType !== 'mindmeld' || room.phase !== 'voting') return;
+    const cur = room.game.current;
+    const groupsMap = new Map();
+
+    for (const p of room.players) {
+      const raw = cur.answers[p.id];
+      if (!raw) continue;
+      const norm = this._normalizeAnswer(raw);
+      if (!norm) continue;
+      if (!groupsMap.has(norm)) groupsMap.set(norm, { display: raw, playerIds: [] });
+      groupsMap.get(norm).playerIds.push(p.id);
+    }
+
+    const matchedIds = new Set();
+    const groups = [];
+    for (const grp of groupsMap.values()) {
+      const matched = grp.playerIds.length >= 2;
+      if (matched) {
+        for (const pid of grp.playerIds) matchedIds.add(pid);
+      }
+      groups.push({
+        answer: grp.display,
+        matched,
+        players: grp.playerIds.map((pid) => room.players.find((p) => p.id === pid)?.name || 'Player'),
+      });
+    }
+    groups.sort((a, b) => b.players.length - a.players.length);
+
+    const breakdown = room.players.map((p) => {
+      const awarded = matchedIds.has(p.id) ? 2 : 0;
+      p.score += awarded;
+      return {
+        playerId: p.id,
+        name: p.name,
+        answer: cur.answers[p.id] || null,
+        awarded,
+      };
+    });
+
+    room.phase = 'reveal';
+    room.roundEndsAt = null;
+    room.roundResult = {
+      round: room.round,
+      prompt: cur.prompt,
+      anyMatch: matchedIds.size > 0,
+      groups,
+      breakdown,
+    };
+    this._touch(room);
+  }
+
+  /* ---------------- FACT OR FICTION ---------------- */
+
+  _applyStartFactFictionRound(room, roundNumber) {
+    room.phase = 'voting';
+    room.round = roundNumber;
+    room.votes = {};
+    room.roundResult = null;
+    room.game.guesses = {};
+    room.roundEndsAt = Date.now() + this.roundDurationMs;
+    this._touch(room);
+  }
+
+  _applyRevealFactFictionRound(room) {
+    if (room.gameType !== 'factfiction' || room.phase !== 'voting') return;
+    const item = room.game.items[room.round - 1];
+    const correctVoters = Object.entries(room.game.guesses)
+      .filter(([, g]) => g.choice === item.answer)
+      .sort((a, b) => a[1].at - b[1].at);
+    const fastestId = correctVoters[0]?.[0] || null;
+
+    const breakdown = room.players.map((p) => {
+      const guess = room.game.guesses[p.id];
+      const correct = Boolean(guess && guess.choice === item.answer);
+      const awarded = correct ? (p.id === fastestId ? 2 : 1) : 0;
+      p.score += awarded;
+      return {
+        playerId: p.id,
+        name: p.name,
+        choice: guess ? guess.choice : null,
+        correct,
+        fastest: p.id === fastestId,
+        awarded,
+      };
+    });
+
+    room.phase = 'reveal';
+    room.roundEndsAt = null;
+    room.roundResult = {
+      round: room.round,
+      statement: item.statement,
+      answer: item.answer,
+      note: item.note,
+      fastestName: room.players.find((p) => p.id === fastestId)?.name || null,
+      breakdown,
+    };
+    this._touch(room);
+  }
+
   /* ---------------- UNIFIED INPUTS & TRANSITIONS ---------------- */
 
   async submitVote(rawCode, playerId, playerToken, choice) {
@@ -1178,6 +1481,75 @@ export class GameEngine {
         throw new GameError('WRONG_PHASE', 'Action not allowed right now.', 409);
       }
 
+      if (r.gameType === 'bluff') {
+        const cur = r.game.current;
+        if (r.phase === 'bluffing') {
+          const text = typeof payload.text === 'string' ? payload.text.trim().slice(0, 60) : '';
+          if (!text) throw new GameError('INVALID_BLUFF', 'Write a fake answer before submitting.', 400);
+          if (this._normalizeAnswer(text) === this._normalizeAnswer(cur.answer)) {
+            throw new GameError(
+              'TOO_CLOSE_TO_TRUTH',
+              'That matches the real answer — write a sneaky fake instead!',
+              400,
+            );
+          }
+          cur.bluffs[player.id] = text;
+          r.votes[player.id] = 'submitted';
+          if (Object.keys(cur.bluffs).length >= r.players.length) {
+            this._applyStartBluffVoting(r);
+          } else {
+            this._touch(r);
+          }
+          return;
+        }
+        if (r.phase === 'voting') {
+          const optionId = payload.optionId;
+          const opt = cur.options.find((o) => o.id === optionId);
+          if (!opt) throw new GameError('INVALID_CHOICE', 'Pick one of the listed answers.', 400);
+          if (opt.authorId === player.id) {
+            throw new GameError('OWN_BLUFF', 'You cannot vote for your own fake answer!', 400);
+          }
+          r.votes[player.id] = optionId;
+          if (Object.keys(r.votes).length >= r.players.length) {
+            this._applyRevealBluffRound(r);
+          } else {
+            this._touch(r);
+          }
+          return;
+        }
+        throw new GameError('WRONG_PHASE', 'Action not allowed right now.', 409);
+      }
+
+      if (r.gameType === 'mindmeld') {
+        if (r.phase !== 'voting') throw new GameError('NOT_VOTING', 'Submissions are closed.', 409);
+        const text = typeof payload.text === 'string' ? payload.text.trim().slice(0, 40) : '';
+        if (!text) throw new GameError('INVALID_ANSWER', 'Enter a word or short answer.', 400);
+        r.game.current.answers[player.id] = text;
+        r.votes[player.id] = text;
+        if (Object.keys(r.game.current.answers).length >= r.players.length) {
+          this._applyRevealMindMeldRound(r);
+        } else {
+          this._touch(r);
+        }
+        return;
+      }
+
+      if (r.gameType === 'factfiction') {
+        if (r.phase !== 'voting') throw new GameError('NOT_VOTING', 'Voting is closed.', 409);
+        if (typeof payload.choice !== 'boolean') {
+          throw new GameError('INVALID_CHOICE', 'Pick True or False.', 400);
+        }
+        if (r.game.guesses[player.id]) throw new GameError('ALREADY_VOTED', 'Your answer is locked in.', 409);
+        r.game.guesses[player.id] = { choice: payload.choice, at: Date.now() };
+        r.votes[player.id] = payload.choice ? 'true' : 'false';
+        if (Object.keys(r.game.guesses).length >= r.players.length) {
+          this._applyRevealFactFictionRound(r);
+        } else {
+          this._touch(r);
+        }
+        return;
+      }
+
       throw new GameError('INVALID_GAME', 'Unsupported game type.', 400);
     });
   }
@@ -1217,6 +1589,9 @@ export class GameEngine {
         else if (r.gameType === 'movie') this._applyStartMovieRound(r, r.round + 1);
         else if (r.gameType === 'mostlikely') this._applyStartMostLikelyRound(r, r.round + 1);
         else if (r.gameType === 'wavelength') this._applyStartWavelengthRound(r, r.round + 1);
+        else if (r.gameType === 'bluff') this._applyStartBluffRound(r, r.round + 1);
+        else if (r.gameType === 'mindmeld') this._applyStartMindMeldRound(r, r.round + 1);
+        else if (r.gameType === 'factfiction') this._applyStartFactFictionRound(r, r.round + 1);
       } else {
         r.phase = 'finished';
         r.roundEndsAt = null;
@@ -1237,11 +1612,50 @@ export class GameEngine {
       r.votes = {};
       r.roundEndsAt = null;
       r.roundResult = null;
+      r.stoppedEarly = false;
       r.game = null;
       for (const p of r.players) {
         p.ready = false;
         p.score = 0;
       }
+      this._touch(r);
+    });
+  }
+
+  async stopGameEarly(rawCode, playerId, playerToken) {
+    return this._mutateRoom(rawCode, (r) => {
+      this._getPlayerOrThrow(r, playerId, playerToken);
+      if (r.hostId !== playerId) {
+        throw new GameError('HOST_ONLY', 'Only the host can stop the game early.', 403);
+      }
+      if (r.phase === 'lobby' || r.phase === 'finished') {
+        throw new GameError('WRONG_PHASE', 'No active game to stop.', 409);
+      }
+
+      r.stoppedEarly = true;
+      r.phase = 'finished';
+      r.roundEndsAt = null;
+      this._pushChat(r, null, 'The host ended the game early.', true);
+      this._touch(r);
+    });
+  }
+
+  async transferHost(rawCode, playerId, playerToken, targetPlayerId) {
+    return this._mutateRoom(rawCode, (r) => {
+      this._getPlayerOrThrow(r, playerId, playerToken);
+      if (r.hostId !== playerId) {
+        throw new GameError('HOST_ONLY', 'Only the host can transfer host control.', 403);
+      }
+      if (!targetPlayerId || targetPlayerId === r.hostId) {
+        throw new GameError('ALREADY_HOST', 'Select another player to make host.', 400);
+      }
+      const target = r.players.find((p) => p.id === targetPlayerId);
+      if (!target) {
+        throw new GameError('PLAYER_NOT_FOUND', 'That player is not in the room.', 404);
+      }
+
+      r.hostId = target.id;
+      this._pushChat(r, null, `${target.name} is now the host.`, true);
       this._touch(r);
     });
   }
@@ -1259,6 +1673,34 @@ export class GameEngine {
         this._applyRevealMajorityRound(r);
         return;
       }
+      this._touch(r);
+    });
+  }
+
+  async kickPlayer(rawCode, playerId, playerToken, targetPlayerId) {
+    return this._mutateRoom(rawCode, (r) => {
+      this._getPlayerOrThrow(r, playerId, playerToken);
+      if (r.hostId !== playerId) {
+        throw new GameError('HOST_ONLY', 'Only the host can kick players.', 403);
+      }
+      if (r.phase !== 'lobby' && r.phase !== 'finished') {
+        throw new GameError('WRONG_PHASE', 'Players can only be kicked in the lobby.', 409);
+      }
+      if (!targetPlayerId || targetPlayerId === r.hostId) {
+        throw new GameError('CANNOT_KICK_HOST', 'Select another player to kick.', 400);
+      }
+      const target = r.players.find((p) => p.id === targetPlayerId);
+      if (!target) {
+        throw new GameError('PLAYER_NOT_FOUND', 'That player is no longer in the room.', 404);
+      }
+
+      r.players = r.players.filter((p) => p.id !== targetPlayerId);
+      delete r.votes[targetPlayerId];
+      if (!Array.isArray(r.kickedIds)) r.kickedIds = [];
+      r.kickedIds.push(targetPlayerId);
+      if (r.kickedIds.length > 50) r.kickedIds = r.kickedIds.slice(-50);
+
+      this._pushChat(r, null, `${target.name} was removed from the lobby by the host.`, true);
       this._touch(r);
     });
   }
@@ -1378,10 +1820,45 @@ export class GameEngine {
       };
     }
 
+    if (room.gameType === 'bluff' && room.game) {
+      const cur = room.game.current;
+      return {
+        category: cur?.category || '',
+        prompt: cur?.prompt || '',
+        myBluff: cur?.bluffs?.[playerId] || null,
+        options:
+          room.phase === 'voting'
+            ? cur.options.map((o) => ({
+                id: o.id,
+                text: o.text,
+                isYours: o.authorId === playerId,
+              }))
+            : [],
+      };
+    }
+
+    if (room.gameType === 'mindmeld' && room.game) {
+      const cur = room.game.current;
+      return {
+        prompt: cur?.prompt || '',
+        myAnswer: cur?.answers?.[playerId] || null,
+      };
+    }
+
+    if (room.gameType === 'factfiction' && room.game) {
+      const item = room.game.items?.[room.round - 1];
+      return {
+        statement: item?.statement || '',
+      };
+    }
+
     return null;
   }
 
   serializeForPlayer(room, playerId) {
+    if (Array.isArray(room.kickedIds) && room.kickedIds.includes(playerId)) {
+      throw new GameError('KICKED', 'You were removed from the room by the host.', 403);
+    }
     const you = room.players.find((p) => p.id === playerId);
     if (!you) {
       throw new GameError('INVALID_SESSION', 'Player session not found in this room.', 401);
@@ -1415,9 +1892,11 @@ export class GameEngine {
       gameOptions: room.gameOptions,
       catalog: Object.values(GAME_CATALOG),
       movieVibes: MOVIE_VIBES,
+      roundOptions: ROUND_OPTIONS,
       phase: room.phase,
       round: room.round,
       totalRounds: room.totalRounds,
+      stoppedEarly: Boolean(room.stoppedEarly),
       hostId: room.hostId,
       version: room.version,
       now: Date.now(),

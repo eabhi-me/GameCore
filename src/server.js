@@ -46,7 +46,16 @@ export function createAppServer(options = {}) {
       try {
         const state = engine.serializeForPlayer(room, sub.playerId);
         sub.res.write(`event: state\ndata: ${JSON.stringify(state)}\n\n`);
-      } catch {
+      } catch (err) {
+        if (err instanceof GameError && err.code === 'KICKED') {
+          try {
+            sub.res.write(`event: kicked\ndata: ${JSON.stringify({ message: err.message })}\n\n`);
+            sub.res.end();
+          } catch {
+            // Ignore closed stream.
+          }
+          subs.delete(sub);
+        }
         // Ignore dead streams; close handler cleans up.
       }
     }
@@ -281,6 +290,38 @@ export function createAppServer(options = {}) {
     wrap(async (req, res) => {
       const { playerId, playerToken, ready } = req.body || {};
       const room = await engine.toggleReady(req.params.code, playerId, playerToken, ready);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ syncMode, state: engine.serializeForPlayer(room, playerId) });
+    }),
+  );
+
+  app.post(
+    '/api/rooms/:code/kick',
+    wrap(async (req, res) => {
+      const { playerId, playerToken, targetId } = req.body || {};
+      const room = await engine.kickPlayer(req.params.code, playerId, playerToken, targetId);
+      metric('rooms.kicked', 1, { outcome: 'success' });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ syncMode, state: engine.serializeForPlayer(room, playerId) });
+    }),
+  );
+
+  app.post(
+    '/api/rooms/:code/host',
+    wrap(async (req, res) => {
+      const { playerId, playerToken, targetId } = req.body || {};
+      const room = await engine.transferHost(req.params.code, playerId, playerToken, targetId);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ syncMode, state: engine.serializeForPlayer(room, playerId) });
+    }),
+  );
+
+  app.post(
+    '/api/rooms/:code/stop',
+    wrap(async (req, res) => {
+      const { playerId, playerToken } = req.body || {};
+      const room = await engine.stopGameEarly(req.params.code, playerId, playerToken);
+      metric('game.stopped_early', 1, { gameType: room.gameType });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ syncMode, state: engine.serializeForPlayer(room, playerId) });
     }),

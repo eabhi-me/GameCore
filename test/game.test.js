@@ -465,3 +465,336 @@ test('MongoRoomStore shares room state across independent serverless GameEngine 
   await instanceA.shutdown();
   await instanceB.shutdown();
 });
+
+test('Host can kick an unready player via /kick and immediately start the game, while kicked player receives KICKED', async () => {
+  const { server, closeAll } = createAppServer({
+    roundDurationMs: 5_000,
+    disconnectGraceMs: 200,
+    store: new MemoryRoomStore(),
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const createRes = await fetch(`${base}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Host' }),
+    });
+    const hostAuth = await createRes.json();
+
+    const p2Res = await fetch(`${base}/api/rooms/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: hostAuth.roomCode, name: 'ReadyFriend' }),
+    });
+    const p2Auth = await p2Res.json();
+
+    const p3Res = await fetch(`${base}/api/rooms/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: hostAuth.roomCode, name: 'AFKPerson' }),
+    });
+    const p3Auth = await p3Res.json();
+
+    // Open SSE for AFKPerson to verify real-time kicked event
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(
+      `${base}/api/rooms/${hostAuth.roomCode}/events?playerId=${p3Auth.playerId}&playerToken=${p3Auth.playerToken}`,
+      { signal: sseAbort.signal },
+    );
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+
+    // Host and ReadyFriend ready up, AFKPerson does not -> cannot start yet
+    await fetch(`${base}/api/rooms/${hostAuth.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: hostAuth.playerId, playerToken: hostAuth.playerToken, ready: true }),
+    });
+    await fetch(`${base}/api/rooms/${hostAuth.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2Auth.playerId, playerToken: p2Auth.playerToken, ready: true }),
+    });
+
+    // Non-host cannot kick
+    const forbiddenKick = await fetch(`${base}/api/rooms/${hostAuth.roomCode}/kick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        playerId: p2Auth.playerId,
+        playerToken: p2Auth.playerToken,
+        targetId: p3Auth.playerId,
+      }),
+    });
+    assert.equal(forbiddenKick.status, 403);
+
+    // Host kicks AFKPerson -> canStart becomes true immediately
+    const kickRes = await fetch(`${base}/api/rooms/${hostAuth.roomCode}/kick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        playerId: hostAuth.playerId,
+        playerToken: hostAuth.playerToken,
+        targetId: p3Auth.playerId,
+      }),
+    });
+    assert.equal(kickRes.status, 200);
+    const afterKick = await kickRes.json();
+    assert.equal(afterKick.state.players.length, 2);
+    assert.equal(afterKick.state.canStart.ok, true);
+
+    // AFKPerson receives event: kicked over SSE and 403 KICKED on state poll
+    let sseText = '';
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && !sseText.includes('event: kicked')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseText += decoder.decode(value, { stream: true });
+    }
+    assert.match(sseText, /event: kicked/);
+
+    const kickedStateRes = await fetch(
+      `${base}/api/rooms/${hostAuth.roomCode}/state?playerId=${p3Auth.playerId}&playerToken=${p3Auth.playerToken}`,
+    );
+    assert.equal(kickedStateRes.status, 403);
+    const kickedBody = await kickedStateRes.json();
+    assert.equal(kickedBody.error.code, 'KICKED');
+
+    // Host can now start the game immediately
+    const startRes = await fetch(`${base}/api/rooms/${hostAuth.roomCode}/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: hostAuth.playerId, playerToken: hostAuth.playerToken }),
+    });
+    assert.equal(startRes.status, 200);
+    const started = await startRes.json();
+    assert.equal(started.state.phase, 'voting');
+
+    sseAbort.abort();
+  } finally {
+    await closeAll();
+  }
+});
+
+test('Host transfer, configurable rounds (5), early stop (/stop), and new games (Bluff Check, Mind Meld, Fact or Fiction) work cleanly', async () => {
+  const { server, closeAll } = createAppServer({
+    roundDurationMs: 5_000,
+    disconnectGraceMs: 200,
+    store: new MemoryRoomStore(),
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const p1 = await (
+      await fetch(`${base}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Alice' }),
+      })
+    ).json();
+    const p2 = await (
+      await fetch(`${base}/api/rooms/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: p1.roomCode, name: 'Bob' }),
+      })
+    ).json();
+
+    // Non-host cannot transfer host
+    const badTransfer = await fetch(`${base}/api/rooms/${p1.roomCode}/host`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken, targetId: p1.playerId }),
+    });
+    assert.equal(badTransfer.status, 403);
+
+    // Alice transfers host to Bob
+    const transferRes = await fetch(`${base}/api/rooms/${p1.roomCode}/host`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p1.playerId, playerToken: p1.playerToken, targetId: p2.playerId }),
+    });
+    assert.equal(transferRes.status, 200);
+    const transferred = await transferRes.json();
+    assert.equal(transferred.state.hostId, p2.playerId);
+
+    // Bob configures Bluff Check with 5 rounds
+    const cfgRes = await fetch(`${base}/api/rooms/${p1.roomCode}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        playerId: p2.playerId,
+        playerToken: p2.playerToken,
+        gameType: 'bluff',
+        gameOptions: { rounds: 5 },
+      }),
+    });
+    assert.equal(cfgRes.status, 200);
+    const cfg = await cfgRes.json();
+    assert.equal(cfg.state.gameOptions.rounds, 5);
+
+    await fetch(`${base}/api/rooms/${p1.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p1.playerId, playerToken: p1.playerToken, ready: true }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken, ready: true }),
+    });
+
+    const startRes = await fetch(`${base}/api/rooms/${p1.roomCode}/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken }),
+    });
+    const started = await startRes.json();
+    assert.equal(started.state.totalRounds, 5);
+    assert.equal(started.state.phase, 'bluffing');
+
+    // Submit bluffs -> voting -> reveal
+    await fetch(`${base}/api/rooms/${p1.roomCode}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p1.playerId, playerToken: p1.playerToken, type: 'bluff', text: 'Seven' }),
+    });
+    const afterBluffs = await (
+      await fetch(`${base}/api/rooms/${p1.roomCode}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken, type: 'bluff', text: 'Zero' }),
+      })
+    ).json();
+    assert.equal(afterBluffs.state.phase, 'voting');
+
+    // Alice picks Truth (+2), Bob picks Alice's bluff (Alice +1 fooled)
+    const aliceBluffOpt = afterBluffs.state.game.options.find((o) => !o.isYours && o.id !== 'truth');
+    await fetch(`${base}/api/rooms/${p1.roomCode}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p1.playerId, playerToken: p1.playerToken, type: 'vote', optionId: 'truth' }),
+    });
+    const bluffReveal = await (
+      await fetch(`${base}/api/rooms/${p1.roomCode}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          playerId: p2.playerId,
+          playerToken: p2.playerToken,
+          type: 'vote',
+          optionId: aliceBluffOpt.id,
+        }),
+      })
+    ).json();
+    assert.equal(bluffReveal.state.phase, 'reveal');
+    assert.equal(bluffReveal.state.players.find((p) => p.id === p1.playerId).score, 3);
+
+    // Bob (new host) stops the 5-round game early after Round 1
+    const stopRes = await fetch(`${base}/api/rooms/${p1.roomCode}/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken }),
+    });
+    assert.equal(stopRes.status, 200);
+    const stopped = await stopRes.json();
+    assert.equal(stopped.state.phase, 'finished');
+    assert.equal(stopped.state.stoppedEarly, true);
+    assert.equal(stopped.state.scoreboard[0].name, 'Alice');
+
+    // Return to lobby, test Mind Meld and Fact or Fiction
+    await fetch(`${base}/api/rooms/${p1.roomCode}/replay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken, gameType: 'mindmeld' }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p1.playerId, playerToken: p1.playerToken, ready: true }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken, ready: true }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p1.playerId, playerToken: p1.playerToken, type: 'answer', text: 'Apple' }),
+    });
+    const mmReveal = await (
+      await fetch(`${base}/api/rooms/${p1.roomCode}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken, type: 'answer', text: ' apple ' }),
+      })
+    ).json();
+    assert.equal(mmReveal.state.phase, 'reveal');
+    assert.equal(mmReveal.state.roundResult.anyMatch, true);
+    assert.equal(mmReveal.state.players.every((p) => p.score === 2), true);
+
+    // Stop early & play Fact or Fiction
+    await fetch(`${base}/api/rooms/${p1.roomCode}/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/replay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken, gameType: 'factfiction' }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p1.playerId, playerToken: p1.playerToken, ready: true }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken, ready: true }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken }),
+    });
+    await fetch(`${base}/api/rooms/${p1.roomCode}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: p1.playerId, playerToken: p1.playerToken, type: 'vote', choice: true }),
+    });
+    const ffReveal = await (
+      await fetch(`${base}/api/rooms/${p1.roomCode}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId: p2.playerId, playerToken: p2.playerToken, type: 'vote', choice: false }),
+      })
+    ).json();
+    assert.equal(ffReveal.state.phase, 'reveal');
+    assert.equal(ffReveal.state.players.some((p) => p.score === 2), true);
+  } finally {
+    await closeAll();
+  }
+});

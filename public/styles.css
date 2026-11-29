@@ -1021,6 +1021,40 @@ input[type='text']:focus {
   margin-right: 6px;
 }
 
+.btn-xs {
+  min-height: 28px;
+  padding: 2px 9px;
+  font-size: 0.74rem;
+  border-radius: 999px;
+}
+
+.btn-danger-ghost {
+  background: var(--rose-soft);
+  border-color: #fecaca;
+  color: #991b1b;
+}
+
+.btn-danger-ghost:hover:not(:disabled) {
+  background: #fee2e2;
+  border-color: #fca5a5;
+}
+
+.btn-host-ghost {
+  background: var(--gold-soft);
+  border-color: #fde68a;
+  color: #92400e;
+}
+
+.btn-host-ghost:hover:not(:disabled) {
+  background: #fde68a;
+}
+
+.phase-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 @media (min-width: 560px) {
   .game-grid {
     grid-template-columns: 1fr 1fr;

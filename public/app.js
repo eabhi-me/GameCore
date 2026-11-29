@@ -24,6 +24,7 @@ const ui = {
 
   roomView: el('room-view'),
   phaseBadge: el('phase-badge'),
+  stopGameBtn: el('stop-game-btn'),
   leaveRoomBtn: el('leave-room-btn'),
   nextActionText: el('next-action-text'),
   roomError: el('room-error'),
@@ -35,6 +36,8 @@ const ui = {
   gameSelectorHint: el('game-selector-hint'),
   gameCatalogGrid: el('game-catalog-grid'),
   selectedGameSummary: el('selected-game-summary'),
+  roundOptionsBox: el('round-options-box'),
+  roundsSelect: el('rounds-select'),
   movieVibeBox: el('movie-vibe-box'),
   movieVibeSelect: el('movie-vibe-select'),
   lobbyPlayerCount: el('lobby-player-count'),
@@ -109,6 +112,7 @@ let copyResetTimer = null;
 let secretHidden = false;
 let dialDraft = 50;
 let clueDraft = '';
+let textDraft = '';
 let lastPhaseKey = '';
 
 function createEl(tag, className, text) {
@@ -232,6 +236,7 @@ function updateState(state) {
   if (phaseKey !== lastPhaseKey) {
     lastPhaseKey = phaseKey;
     clueDraft = '';
+    textDraft = '';
     dialDraft = 50;
     secretHidden = false;
   }
@@ -283,6 +288,10 @@ async function fetchLatestState() {
       }
     }
   } catch (err) {
+    if (err.code === 'KICKED') {
+      handleExpiredSession(err.message);
+      return;
+    }
     if (err.status === 404 || err.status === 401) {
       handleExpiredSession('Your room session ended or could not be found.');
       return;
@@ -319,6 +328,15 @@ function connectEvents() {
       }
     } catch {
       // Ignore malformed payload.
+    }
+  });
+
+  es.addEventListener('kicked', (evt) => {
+    try {
+      const parsed = JSON.parse(evt.data);
+      handleExpiredSession(parsed?.message || 'You were removed from the room by the host.');
+    } catch {
+      handleExpiredSession('You were removed from the room by the host.');
     }
   });
 
@@ -469,6 +487,43 @@ function describePhaseAndAction(state) {
     }
   }
 
+  if (state.gameType === 'bluff') {
+    if (state.phase === 'bluffing') {
+      return {
+        badge: `Bluff Check · Write Bluff (${state.round}/${state.totalRounds})`,
+        action: state.you.hasVoted
+          ? 'Bluff submitted! Waiting for others...'
+          : 'Next: Write a convincing fake answer for the blank!',
+      };
+    }
+    if (state.phase === 'voting') {
+      return {
+        badge: `Bluff Check · Spot the Truth (${state.round}/${state.totalRounds})`,
+        action: state.you.hasVoted
+          ? 'Vote locked in! Waiting for others...'
+          : 'Next: Pick which answer you think is the real truth.',
+      };
+    }
+  }
+
+  if (state.gameType === 'mindmeld' && state.phase === 'voting') {
+    return {
+      badge: `Mind Meld · Round ${state.round} of ${state.totalRounds}`,
+      action: state.you.hasVoted
+        ? 'Answer locked in! Waiting for others...'
+        : 'Next: Type one word/answer you think another player will also pick!',
+    };
+  }
+
+  if (state.gameType === 'factfiction' && state.phase === 'voting') {
+    return {
+      badge: `Fact or Fiction · Round ${state.round} of ${state.totalRounds}`,
+      action: state.you.hasVoted
+        ? 'Answer locked in! Waiting for others...'
+        : 'Next: Decide whether the statement is True or False!',
+    };
+  }
+
   if (state.phase === 'voting') {
     const remainingVoters = state.players.filter((p) => !p.hasVoted).length;
     const action = state.you.hasVoted
@@ -523,6 +578,21 @@ function buildPlayerItem(player, options = {}) {
         player.ready ? 'Ready' : 'Not Ready',
       ),
     );
+    if (roomState.you.isHost && !player.isHost) {
+      const hostBtn = createEl('button', 'btn btn-host-ghost btn-xs', 'Make Host');
+      hostBtn.type = 'button';
+      hostBtn.setAttribute('aria-label', `Make ${player.name} host`);
+      hostBtn.addEventListener('click', () => {
+        performRoomAction('host', { targetId: player.id });
+      });
+      const kickBtn = createEl('button', 'btn btn-danger-ghost btn-xs', 'Kick');
+      kickBtn.type = 'button';
+      kickBtn.setAttribute('aria-label', `Kick ${player.name}`);
+      kickBtn.addEventListener('click', () => {
+        performRoomAction('kick', { targetId: player.id });
+      });
+      right.append(hostBtn, kickBtn);
+    }
   } else if (options.mode === 'standings') {
     if (options.awarded > 0) {
       right.appendChild(createEl('span', 'badge badge-plus', `+${options.awarded}`));
@@ -611,10 +681,7 @@ function renderLobby(state) {
       btn.append(head, createEl('span', 'game-option-tagline', g.tagline));
       btn.addEventListener('click', () => {
         if (state.you.isHost) {
-          performRoomAction('config', {
-            gameType: g.id,
-            gameOptions: { movieVibe: ui.movieVibeSelect.value || state.gameOptions?.movieVibe || 'all' },
-          });
+          performRoomAction('config', { gameType: g.id });
         }
       });
       return btn;
@@ -622,6 +689,21 @@ function renderLobby(state) {
   );
 
   ui.selectedGameSummary.textContent = state.gameMeta?.summary || '';
+
+  if (state.gameMeta?.supportsRounds) {
+    ui.roundOptionsBox.classList.remove('hidden');
+    ui.roundsSelect.replaceChildren(
+      ...(state.roundOptions || [3, 5, 7]).map((cnt) => {
+        const opt = createEl('option', '', `${cnt} rounds`);
+        opt.value = String(cnt);
+        if (cnt === Number(state.gameOptions?.rounds || 3)) opt.selected = true;
+        return opt;
+      }),
+    );
+    ui.roundsSelect.disabled = !state.you.isHost;
+  } else {
+    ui.roundOptionsBox.classList.add('hidden');
+  }
 
   if (state.gameType === 'movie') {
     ui.movieVibeBox.classList.remove('hidden');
@@ -1401,6 +1483,283 @@ function renderWavelength(state) {
   }
 }
 
+function renderBluffCheck(state) {
+  const c = ui.customGameSection;
+  c.classList.remove('hidden');
+  c.replaceChildren();
+  const g = state.game;
+  const host = state.players.find((p) => p.id === state.hostId);
+  if (!g) return;
+
+  if (state.phase === 'bluffing') {
+    c.appendChild(buildTimerBlock(`Round ${state.round} of ${state.totalRounds} · ${g.category}`));
+    c.appendChild(createEl('h2', 'question-prompt', g.prompt));
+
+    if (state.you.hasVoted) {
+      const box = createEl('div', 'subcard stack-xs');
+      box.appendChild(createEl('strong', '', 'Bluff locked in!'));
+      box.appendChild(createEl('p', 'small muted', `Your fake answer: "${g.myBluff || ''}"`));
+      c.appendChild(box);
+    } else {
+      const form = createEl('form', 'join-row');
+      const input = createEl('input');
+      input.type = 'text';
+      input.maxLength = 60;
+      input.placeholder = 'Write a believable fake answer...';
+      input.value = textDraft;
+      input.addEventListener('input', () => {
+        textDraft = input.value;
+      });
+      const btn = createEl('button', 'btn btn-primary', 'Submit Bluff');
+      btn.type = 'submit';
+      form.append(input, btn);
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        performRoomAction('action', { type: 'bluff', text: input.value });
+      });
+      c.appendChild(form);
+    }
+
+    const chips = createEl('ul', 'chip-list');
+    for (const p of state.players) {
+      chips.appendChild(
+        createEl('li', `chip ${p.hasVoted ? 'chip-done' : ''}`, `${p.name}: ${p.hasVoted ? 'Ready' : 'Writing...'}`),
+      );
+    }
+    c.appendChild(chips);
+    return;
+  }
+
+  if (state.phase === 'voting') {
+    c.appendChild(buildTimerBlock(`Round ${state.round} of ${state.totalRounds} · Spot the Truth`));
+    c.appendChild(createEl('h2', 'question-prompt', g.prompt));
+
+    const grid = createEl('div', 'target-grid');
+    for (const opt of g.options || []) {
+      const picked = state.you.myVote === opt.id;
+      const btn = createEl('button', `target-btn ${picked ? 'selected' : ''}`);
+      btn.type = 'button';
+      btn.disabled = state.you.hasVoted || opt.isYours;
+      btn.appendChild(createEl('span', '', opt.text));
+      if (opt.isYours) btn.appendChild(createEl('span', 'badge badge-wait', 'Your bluff'));
+      else if (picked) btn.appendChild(createEl('span', 'badge badge-you', 'Picked'));
+      btn.addEventListener('click', () =>
+        performRoomAction('action', { type: 'vote', optionId: opt.id }),
+      );
+      grid.appendChild(btn);
+    }
+    c.appendChild(grid);
+
+    const chips = createEl('ul', 'chip-list');
+    for (const p of state.players) {
+      chips.appendChild(
+        createEl('li', `chip ${p.hasVoted ? 'chip-done' : ''}`, `${p.name}: ${p.hasVoted ? 'Voted' : 'Thinking...'}`),
+      );
+    }
+    c.appendChild(chips);
+    return;
+  }
+
+  if (state.phase === 'reveal' && state.roundResult) {
+    const res = state.roundResult;
+    const banner = createEl('div', 'outcome-banner outcome-win');
+    banner.appendChild(createEl('h2', '', `Real Answer: ${res.answer}`));
+    banner.appendChild(createEl('p', 'muted', res.prompt));
+    c.appendChild(banner);
+
+    const ul = createEl('ul', 'player-list');
+    for (const opt of res.options) {
+      const li = createEl('li', 'player-item');
+      const left = createEl('div', 'player-identity');
+      left.appendChild(createEl('span', 'player-name', opt.text));
+      left.appendChild(
+        createEl('span', `badge ${opt.isTruth ? 'badge-ready' : 'badge-wait'}`, opt.isTruth ? 'TRUTH' : `by ${opt.authorName}`),
+      );
+      const right = createEl('div', 'player-identity');
+      right.appendChild(
+        createEl(
+          'span',
+          'muted small',
+          opt.voters.length ? `Picked by ${opt.voters.join(', ')}` : 'No votes',
+        ),
+      );
+      li.append(left, right);
+      ul.appendChild(li);
+    }
+    c.appendChild(ul);
+
+    const awardedMap = new Map(res.breakdown.map((b) => [b.playerId, b.awarded]));
+    appendStandingsBlock(c, state, awardedMap);
+    appendHostNextControls(
+      c,
+      state,
+      state.round < state.totalRounds ? `Start Round ${state.round + 1}` : 'See Final Scoreboard',
+      `Waiting for ${host ? host.name : 'the host'} to continue...`,
+    );
+  }
+}
+
+function renderMindMeld(state) {
+  const c = ui.customGameSection;
+  c.classList.remove('hidden');
+  c.replaceChildren();
+  const g = state.game;
+  const host = state.players.find((p) => p.id === state.hostId);
+  if (!g) return;
+
+  if (state.phase === 'voting') {
+    c.appendChild(buildTimerBlock(`Round ${state.round} of ${state.totalRounds} · Mind Meld`));
+    c.appendChild(createEl('h2', 'question-prompt', g.prompt));
+
+    if (state.you.hasVoted) {
+      const box = createEl('div', 'subcard stack-xs');
+      box.appendChild(createEl('strong', '', 'Answer locked in!'));
+      box.appendChild(createEl('p', 'small muted', `You typed: "${g.myAnswer || state.you.myVote || ''}"`));
+      c.appendChild(box);
+    } else {
+      const form = createEl('form', 'join-row');
+      const input = createEl('input');
+      input.type = 'text';
+      input.maxLength = 40;
+      input.placeholder = 'Type one word or short answer...';
+      input.value = textDraft;
+      input.addEventListener('input', () => {
+        textDraft = input.value;
+      });
+      const btn = createEl('button', 'btn btn-primary', 'Lock In');
+      btn.type = 'submit';
+      form.append(input, btn);
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        performRoomAction('action', { type: 'answer', text: input.value });
+      });
+      c.appendChild(form);
+    }
+
+    const chips = createEl('ul', 'chip-list');
+    for (const p of state.players) {
+      chips.appendChild(
+        createEl('li', `chip ${p.hasVoted ? 'chip-done' : ''}`, `${p.name}: ${p.hasVoted ? 'Locked' : 'Thinking...'}`),
+      );
+    }
+    c.appendChild(chips);
+    return;
+  }
+
+  if (state.phase === 'reveal' && state.roundResult) {
+    const res = state.roundResult;
+    const banner = createEl('div', `outcome-banner ${res.anyMatch ? 'outcome-win' : 'outcome-tie'}`);
+    banner.appendChild(
+      createEl('h2', '', res.anyMatch ? 'Mind Meld! (+2 pts to matching players)' : 'No Matches — 0 points awarded'),
+    );
+    banner.appendChild(createEl('p', 'muted', res.prompt));
+    c.appendChild(banner);
+
+    const ul = createEl('ul', 'player-list');
+    for (const grp of res.groups) {
+      const li = createEl('li', 'player-item');
+      const left = createEl('div', 'player-identity');
+      left.appendChild(createEl('span', 'player-name', grp.answer));
+      if (grp.matched) left.appendChild(createEl('span', 'badge badge-plus', '+2 pts'));
+      const right = createEl('div', 'player-identity');
+      right.appendChild(createEl('span', 'muted small', grp.players.join(', ')));
+      li.append(left, right);
+      ul.appendChild(li);
+    }
+    c.appendChild(ul);
+
+    const awardedMap = new Map(res.breakdown.map((b) => [b.playerId, b.awarded]));
+    appendStandingsBlock(c, state, awardedMap);
+    appendHostNextControls(
+      c,
+      state,
+      state.round < state.totalRounds ? `Start Round ${state.round + 1}` : 'See Final Scoreboard',
+      `Waiting for ${host ? host.name : 'the host'} to continue...`,
+    );
+  }
+}
+
+function renderFactFiction(state) {
+  const c = ui.customGameSection;
+  c.classList.remove('hidden');
+  c.replaceChildren();
+  const g = state.game;
+  const host = state.players.find((p) => p.id === state.hostId);
+  if (!g) return;
+
+  if (state.phase === 'voting') {
+    c.appendChild(buildTimerBlock(`Round ${state.round} of ${state.totalRounds} · Fact or Fiction`));
+    c.appendChild(createEl('h2', 'question-prompt', g.statement));
+
+    const grid = createEl('div', 'choices-grid');
+    for (const val of [true, false]) {
+      const label = val ? 'True (Fact)' : 'False (Fiction)';
+      const picked = state.you.myVote === (val ? 'true' : 'false');
+      const btn = createEl('button', `choice-card ${picked ? 'selected' : ''}`);
+      btn.type = 'button';
+      btn.disabled = state.you.hasVoted;
+      btn.appendChild(createEl('span', 'choice-key', val ? 'T' : 'F'));
+      btn.appendChild(createEl('span', 'choice-text', label));
+      if (picked) btn.appendChild(createEl('span', 'choice-badge', 'Locked'));
+      btn.addEventListener('click', () =>
+        performRoomAction('action', { type: 'vote', choice: val }),
+      );
+      grid.appendChild(btn);
+    }
+    c.appendChild(grid);
+
+    const chips = createEl('ul', 'chip-list');
+    for (const p of state.players) {
+      chips.appendChild(
+        createEl('li', `chip ${p.hasVoted ? 'chip-done' : ''}`, `${p.name}: ${p.hasVoted ? 'Answered' : 'Thinking...'}`),
+      );
+    }
+    c.appendChild(chips);
+    return;
+  }
+
+  if (state.phase === 'reveal' && state.roundResult) {
+    const res = state.roundResult;
+    const youEntry = res.breakdown.find((b) => b.playerId === state.you.id);
+    const banner = createEl('div', `outcome-banner ${youEntry?.correct ? 'outcome-win' : 'outcome-tie'}`);
+    banner.appendChild(createEl('h2', '', res.answer ? 'TRUE (Fact!)' : 'FALSE (Fiction!)'));
+    banner.appendChild(createEl('p', 'muted', res.note));
+    if (res.fastestName) {
+      banner.appendChild(createEl('p', 'small', `Fastest correct (+2 pts): ${res.fastestName}`));
+    }
+    c.appendChild(banner);
+
+    const ul = createEl('ul', 'player-list');
+    for (const b of res.breakdown) {
+      const li = createEl('li', 'player-item');
+      const left = createEl('div', 'player-identity');
+      left.appendChild(createEl('span', 'player-name', b.name));
+      left.appendChild(
+        createEl(
+          'span',
+          'muted small',
+          b.choice === null ? 'No answer' : b.choice ? 'guessed True' : 'guessed False',
+        ),
+      );
+      const right = createEl('div', 'player-identity');
+      if (b.fastest) right.appendChild(createEl('span', 'badge badge-host', 'Fastest'));
+      if (b.awarded > 0) right.appendChild(createEl('span', 'badge badge-plus', `+${b.awarded}`));
+      li.append(left, right);
+      ul.appendChild(li);
+    }
+    c.appendChild(ul);
+
+    const awardedMap = new Map(res.breakdown.map((b) => [b.playerId, b.awarded]));
+    appendStandingsBlock(c, state, awardedMap);
+    appendHostNextControls(
+      c,
+      state,
+      state.round < state.totalRounds ? `Start Round ${state.round + 1}` : 'See Final Scoreboard',
+      `Waiting for ${host ? host.name : 'the host'} to continue...`,
+    );
+  }
+}
+
 function renderChat(state) {
   const showChat =
     state.gameType === 'oddword' ||
@@ -1447,7 +1806,10 @@ function renderFinished(state) {
   ui.finishedSection.classList.remove('hidden');
 
   const board = state.scoreboard || [];
-  if (state.gameType === 'mafia' && state.game?.winningTeam) {
+  if (state.stoppedEarly) {
+    ui.winnerHeadline.textContent = 'Game Ended Early';
+    ui.winnerSubtext.textContent = 'The host stopped the match — current standings below.';
+  } else if (state.gameType === 'mafia' && state.game?.winningTeam) {
     const winTeam = state.game.winningTeam === 'town' ? 'Town Wins!' : 'Mafia Wins!';
     ui.winnerHeadline.textContent = winTeam;
     ui.winnerSubtext.textContent = 'All secret roles are revealed below.';
@@ -1522,6 +1884,10 @@ function render() {
   ui.phaseBadge.textContent = badge;
   ui.nextActionText.textContent = action;
 
+  const showStop =
+    roomState.you.isHost && roomState.phase !== 'lobby' && roomState.phase !== 'finished';
+  ui.stopGameBtn.classList.toggle('hidden', !showStop);
+
   ui.lobbySection.classList.add('hidden');
   ui.votingSection.classList.add('hidden');
   ui.revealSection.classList.add('hidden');
@@ -1545,6 +1911,12 @@ function render() {
     renderMostLikely(roomState);
   } else if (roomState.gameType === 'wavelength') {
     renderWavelength(roomState);
+  } else if (roomState.gameType === 'bluff') {
+    renderBluffCheck(roomState);
+  } else if (roomState.gameType === 'mindmeld') {
+    renderMindMeld(roomState);
+  } else if (roomState.gameType === 'factfiction') {
+    renderFactFiction(roomState);
   }
 
   renderChat(roomState);
@@ -1628,6 +2000,10 @@ async function performRoomAction(action, payload = {}) {
     );
     if (data?.state) updateState(data.state);
   } catch (err) {
+    if (err.code === 'KICKED') {
+      handleExpiredSession(err.message);
+      return;
+    }
     if (err.status === 404 || err.status === 401) {
       handleExpiredSession('Your room session expired. Join or create a new room.');
       return;
@@ -1704,12 +2080,20 @@ function bindEvents() {
   ui.createRoomBtn.addEventListener('click', handleCreateRoom);
   ui.joinRoomBtn.addEventListener('click', handleJoinRoom);
   ui.copyInviteBtn.addEventListener('click', handleCopyInvite);
+  ui.stopGameBtn.addEventListener('click', () => performRoomAction('stop'));
   ui.leaveRoomBtn.addEventListener('click', handleLeaveRoom);
+
+  ui.roundsSelect.addEventListener('change', () => {
+    if (roomState?.you?.isHost) {
+      performRoomAction('config', {
+        gameOptions: { rounds: Number(ui.roundsSelect.value) },
+      });
+    }
+  });
 
   ui.movieVibeSelect.addEventListener('change', () => {
     if (roomState?.you?.isHost) {
       performRoomAction('config', {
-        gameType: roomState.gameType,
         gameOptions: { movieVibe: ui.movieVibeSelect.value },
       });
     }
@@ -1786,7 +2170,7 @@ async function init() {
       connectEvents();
       return;
     } catch (err) {
-      if (err.status === 400 || err.status === 401 || err.status === 404) {
+      if (err.status === 400 || err.status === 401 || err.status === 404 || err.code === 'KICKED') {
         saveSession(null);
       } else {
         session = existing;
